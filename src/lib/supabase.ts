@@ -85,6 +85,40 @@ export async function regenerateShareCode(groupId: string): Promise<string> {
 // Test: Tạo khoản chi chia theo % -> lưu trực tiếp splitMode = 'percent' lên Supabase
 export async function syncOperation(operation: Operation) {
   if (!supabase) throw new Error('Chưa cấu hình Supabase.')
+  if (operation.kind === 'period_guest_upsert') {
+    const { error } = await supabase.rpc('upsert_period_guest', {
+      p_group_id: operation.record.groupId,
+      p_period_id: operation.record.periodId,
+      p_guest_id: operation.record.id,
+      p_name: operation.record.name,
+    })
+    if (error) throw formatSupabaseError(error, 'Không thể lưu khách của kỳ này.')
+    return
+  }
+  if (operation.kind === 'expense_upsert') {
+    const { error } = await supabase.rpc('upsert_ledger_expense', {
+      p_op_id: operation.opId,
+      p_operation: operation,
+    })
+    if (error) throw formatSupabaseError(error, 'Không thể lưu khoản chi.')
+    return
+  }
+  if (operation.kind === 'settlement_upsert' && (operation.record.fromType === 'guest' || operation.record.toType === 'guest')) {
+    const { error } = await supabase.rpc('upsert_period_guest_settlement', {
+      p_group_id: operation.groupId,
+      p_settlement: operation.record,
+    })
+    if (error) throw formatSupabaseError(error, 'Không thể lưu quyết toán có khách.')
+    return
+  }
+  if (operation.kind === 'settlement_delete' && operation.storage === 'guest') {
+    const { error } = await supabase.rpc('delete_period_guest_settlement', {
+      p_group_id: operation.groupId,
+      p_settlement_id: operation.recordId,
+    })
+    if (error) throw formatSupabaseError(error, 'Không thể xóa quyết toán của khách.')
+    return
+  }
   const { error } = await supabase.rpc('apply_sync_operation', {
     p_op_id: operation.opId,
     p_operation: operation,

@@ -9,13 +9,26 @@ import { toCanvas } from 'html-to-image'
 import JSZip from 'jszip'
 import {
   equalSplits, getBalances, getMemberDebtBreakdown, getUnpaidTotal, makeDemoLedger, makeId, memberColor, money, normalizeLedger,
-  markClosedPeriodsSettled, suggestSettlements, today, type Expense, type Ledger, type LedgerListItem, type Member, type Operation, type Settlement, type SettlementPeriod,
+  markClosedPeriodsSettled, suggestSettlements, today, type Expense, type Ledger, type LedgerListItem, type Member, type Operation, type PeriodGuest, type Settlement, type SettlementPeriod,
 } from './domain'
 import { clearQueue, queueOperation, readLedger, readQueue, removeOperation, replaceOperation, writeLedger } from './lib/localStore'
 import {
   fetchCloudLedger, fetchMonthlyExpenseTotals, fetchUserLedgers, initializeCloudLedger, isCloudConfigured, regenerateShareCode, signIn, signOut, signUp, supabase, syncOperation,
 } from './lib/supabase'
 import { QR_PAYMENT_DATA_URL } from './qrData'
+
+// Preserve the existing Thương account as an editable default for ledgers created before member payment details existed.
+function getMemberPaymentInfo(member: Member): Member {
+  const hasPaymentInfo = Boolean(member.bankName?.trim() || member.accountHolder?.trim() || member.accountNumber?.trim() || member.paymentQrDataUrl)
+  if (member.paymentInfoConfigured || hasPaymentInfo || member.name.trim().toLocaleLowerCase('vi-VN') !== 'thương') return member
+  return {
+    ...member,
+    bankName: 'TECHCOMBANK',
+    accountHolder: 'LE THI LY THUONG',
+    accountNumber: '1903 8123 1750 16',
+    paymentQrDataUrl: QR_PAYMENT_DATA_URL,
+  }
+}
 
 
 // NOTE(VI): Lý do: Icon xe máy tối giản theo chuẩn phong cách nét vẽ 24x24 của Lucide
@@ -99,11 +112,46 @@ function compressImageFile(file: File, maxSize = 128): Promise<string> {
   })
 }
 
+function preparePaymentQrImage(file: File, maxSize = 640): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = reject
+    reader.onload = () => {
+      const img = new Image()
+      img.onerror = reject
+      img.onload = () => {
+        const scale = Math.min(1, maxSize / Math.max(img.width, img.height))
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.max(1, Math.round(img.width * scale))
+        canvas.height = Math.max(1, Math.round(img.height * scale))
+        const ctx = canvas.getContext('2d')
+        if (!ctx) { resolve(reader.result as string); return }
+        ctx.fillStyle = '#fff'
+        ctx.fillRect(0, 0, canvas.width, canvas.height)
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+        resolve(canvas.toDataURL('image/png'))
+      }
+      img.src = reader.result as string
+    }
+    reader.readAsDataURL(file)
+  })
+}
+
 function MemberAvatar({ member, index, className = '' }: { member?: Member; index?: number; className?: string }) {
   if (member?.avatarUrl) {
     return <span className={`person-avatar ${className}`} style={{ padding: 0, overflow: 'hidden' }}><img src={member.avatarUrl} alt={member.name} style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: '50%' }} /></span>
   }
   return <span className={`person-avatar ${className}`} style={{ background: memberColor(index ?? 0) }}>{(member?.name ?? '?')[0]}</span>
+}
+
+function participantDisplayName(member: Member, ledger?: Ledger) {
+  if (!member.isTemporary) return member.name
+  const guest = member as PeriodGuest
+  const period = ledger?.periods.find((item) => item.id === guest.periodId)
+  if (period?.status === 'open') return `${member.name} (khách)`
+  const orderedPeriods = [...(ledger?.periods ?? [])].sort((a, b) => a.startDate.localeCompare(b.startDate) || a.id.localeCompare(b.id))
+  const periodNumber = orderedPeriods.findIndex((item) => item.id === guest.periodId) + 1
+  return `${member.name} (khách kỳ ${periodNumber > 0 ? periodNumber : '?'})`
 }
 
 function AccountAvatar({
@@ -151,6 +199,7 @@ function applyPendingOperations(ledger: Ledger, operations: Operation[]): Ledger
     if (operation.kind === 'settlement_upsert') return markClosedPeriodsSettled({ ...current, settlements: [operation.record, ...current.settlements.filter((item) => item.id !== operation.record.id)] })
     if (operation.kind === 'settlement_delete') return { ...current, settlements: current.settlements.filter((item) => item.id !== operation.recordId) }
     if (operation.kind === 'members_update') return { ...current, name: operation.groupName, members: operation.members, ownerAvatarUrl: operation.ownerAvatarUrl ?? current.ownerAvatarUrl }
+    if (operation.kind === 'period_guest_upsert') return { ...current, periodGuests: [...(current.periodGuests ?? []).filter((item) => item.id !== operation.record.id), operation.record] }
     const oldPeriod = current.periods.find((period) => period.id === operation.periodId)
     if (!oldPeriod) return current
     const nextPeriod = { ...oldPeriod, endDate: operation.endDate, status: 'settled' as const, settledAt: operation.endDate }
@@ -172,7 +221,7 @@ export default function App() {
   const [showCreateLedgerModal, setShowCreateLedgerModal] = useState(false)
   const [showSettlementSection, setShowSettlementSection] = useState(false)
   const [showSettlementHistoryModal, setShowSettlementHistoryModal] = useState(false)
-  const [pendingSettlement, setPendingSettlement] = useState<{ fromMemberId: string; toMemberId: string; amount: number; periodId: string } | null>(null)
+  const [pendingSettlement, setPendingSettlement] = useState<{ fromMemberId: string; toMemberId: string; fromType?: 'member' | 'guest'; toType?: 'member' | 'guest'; amount: number; periodId: string } | null>(null)
   const [pendingSettlementDelete, setPendingSettlementDelete] = useState<Settlement | null>(null)
   // NOTE(VI): Lý do: Bổ sung popup xác nhận trước khi chốt kỳ để tránh bấm nhầm
   // Trước: Bấm Chốt kỳ lập tức chốt luôn không hỏi lại
@@ -214,6 +263,7 @@ export default function App() {
   const [pendingCount, setPendingCount] = useState(0)
   const [syncing, setSyncing] = useState(false)
   const syncingRef = useRef(false)
+  const lastSyncErrorRef = useRef('')
   const [syncNotice, setSyncNotice] = useState('')
   const [conflictOperation, setConflictOperation] = useState<Operation | null>(null)
   const [sessionReady, setSessionReady] = useState(!isCloudConfigured)
@@ -261,7 +311,7 @@ export default function App() {
     const remote = targetLedger || pendingGuestLedger
     if (!remote) return
     try {
-      localStorage.setItem('chia-tien-guest-ledger-id', remote.id)
+      localStorage.setItem('chia-tien-guest-ledger-id', remote.shareCode || remote.id)
       localStorage.setItem('chia-tien-active-ledger-id', remote.id)
       localStorage.setItem('chia-tien-guest-member-id', selectedMember.id)
       localStorage.setItem('chia-tien-guest-member-name', selectedMember.name)
@@ -407,6 +457,36 @@ export default function App() {
       setLedger(demo)
       await writeLedger(demo)
     }
+    const restoreCachedGuestLedger = async () => {
+      if (effectiveEmail || !saved) return false
+      let guestLedgerId = ''
+      let guestMemberId = ''
+      let guestMemberName = ''
+      try {
+        guestLedgerId = localStorage.getItem('chia-tien-guest-ledger-id') || ''
+        guestMemberId = localStorage.getItem(`chia-tien-guest-member-id-${saved.id}`) || localStorage.getItem('chia-tien-guest-member-id') || ''
+        guestMemberName = localStorage.getItem(`chia-tien-guest-member-name-${saved.id}`) || localStorage.getItem('chia-tien-guest-member-name') || ''
+      } catch {}
+      if (!guestLedgerId || (guestLedgerId !== saved.id && guestLedgerId !== saved.shareCode)) return false
+      const cachedGuestLedger = normalizeLedger(saved)
+      cachedGuestLedger.isGuest = true
+      cachedGuestLedger.isOwner = false
+      if (guestMemberId) cachedGuestLedger.currentMemberId = guestMemberId
+      setLedger(cachedGuestLedger)
+      setActiveLedgerId(saved.id)
+      setNeedsSetup(false)
+      setSyncNotice('Đang dùng dữ liệu sổ đã lưu trên thiết bị; chưa tải được bản mới từ máy chủ.')
+      setUserLedgers([{
+        id: saved.id,
+        name: saved.name,
+        isOwner: false,
+        linkedMemberName: guestMemberName || cachedGuestLedger.members.find((member) => member.id === guestMemberId)?.name || 'Khách',
+        linkedMemberId: guestMemberId || null,
+        shareCode: saved.shareCode || saved.id,
+      }])
+      await writeLedger(cachedGuestLedger)
+      return true
+    }
     setPendingCount((await readQueue()).length)
     if (cloud && isOnline) {
       try {
@@ -443,8 +523,19 @@ export default function App() {
           remote = await fetchCloudLedger(undefined)
         }
         if (!remote?.id && targetId && targetId !== 'uncreated-personal-ledger') {
-          try { localStorage.removeItem('chia-tien-active-ledger-id') } catch {}
-          remote = await fetchCloudLedger(undefined)
+          const fallbackIds = [saved?.shareCode, saved?.id]
+          try { fallbackIds.push(localStorage.getItem('chia-tien-active-ledger-id') || undefined) } catch {}
+          for (const fallbackId of fallbackIds) {
+            if (!fallbackId || fallbackId === targetId || fallbackId === 'uncreated-personal-ledger') continue
+            try {
+              const fallbackRemote = await fetchCloudLedger(fallbackId)
+              if (fallbackRemote?.id) { remote = fallbackRemote; break }
+            } catch {}
+          }
+          if (!remote?.id) {
+            try { localStorage.removeItem('chia-tien-active-ledger-id') } catch {}
+            remote = await fetchCloudLedger(undefined)
+          }
         }
 
         // NOTE(VI): Lý do: Ưu tiên thông minh 100% bằng code frontend, không cần chạy lệnh SQL trên Supabase
@@ -470,6 +561,7 @@ export default function App() {
         const isSkippedSetup = typeof window !== 'undefined' && localStorage.getItem('chia-tien-skipped-setup') === 'true'
 
         if (!remote?.id) {
+          if (await restoreCachedGuestLedger()) return
           if (isSkippedSetup && !hasOwned) {
             const placeholder: Ledger = {
               id: 'uncreated-personal-ledger',
@@ -557,6 +649,7 @@ export default function App() {
         const message = error instanceof Error ? error.message : (error as any)?.message || ''
         const isSkippedSetup = typeof window !== 'undefined' && localStorage.getItem('chia-tien-skipped-setup') === 'true'
         if (message.toLowerCase().includes('no ledger') || message.toLowerCase().includes('not found')) {
+          if (await restoreCachedGuestLedger()) return
           if (isSkippedSetup) {
             const placeholder: Ledger = {
               id: 'uncreated-personal-ledger',
@@ -727,9 +820,9 @@ export default function App() {
   }, [])
 
   const processQueue = useCallback(async () => {
-    if (!isCloudConfigured || !session || !isOnline || syncingRef.current || conflictOperation) return
+    if (!isCloudConfigured || !session || !isOnline || syncingRef.current || conflictOperation) return false
     const queue = await readQueue()
-    if (!queue.length) return
+    if (!queue.length) return true
     syncingRef.current = true; setSyncing(true)
     let currentOperation: Operation | null = null
     try {
@@ -755,7 +848,21 @@ export default function App() {
           throw opErr
         }
       }
-      const fresh = await fetchCloudLedger()
+      let fresh: Ledger
+      try {
+        fresh = await fetchCloudLedger()
+      } catch (refreshError: any) {
+        // Every queued write above was accepted and removed from the queue. A failing
+        // read-after-write must not be reported as a failed save or keep the edit form open.
+        const remainingQueue = await readQueue()
+        const rawMsg = refreshError instanceof Error ? refreshError.message : (refreshError?.message || 'Không tải được dữ liệu mới nhất')
+        const message = String(rawMsg).replace(/\.+$/, '')
+        lastSyncErrorRef.current = ''
+        setSyncNotice(`Đã đồng bộ lên Supabase, nhưng chưa tải lại được dữ liệu mới nhất: ${message}`)
+        setPendingCount(remainingQueue.length)
+        flashSavedStatus()
+        return true
+      }
       // NOTE(VI): Lý do: Bảo vệ các khoản chi vừa thêm trong lúc đang sync; tránh việc fetchCloudLedger đè mất khoản chi mới thêm
       // Trước: setLedger(fresh) ghi đè thẳng bản server, làm mất khoản chi vừa nhập nếu người dùng lưu khoản chi trong lúc syncOperation đang chạy
       // Sau: Đọc lại queue sau vòng lặp; nếu còn thao tác mới thì merge qua applyPendingOperations trước khi lưu
@@ -765,6 +872,8 @@ export default function App() {
       setLedger(merged); await writeLedger(merged)
       await refreshMonthlyTotals()
       setPendingCount(remainingQueue.length); setSyncNotice(''); flashSavedStatus()
+      lastSyncErrorRef.current = ''
+      return true
     } catch (error: any) {
       // NOTE(VI): Lý do: Lấy chính xác thông điệp lỗi từ Supabase/PostgreSQL thay vì gán cứng 'Không thể đồng bộ lúc này' khi error không phải instanceof Error
       // Trước: const message = error instanceof Error ? error.message : 'Không thể đồng bộ lúc này.'
@@ -772,12 +881,14 @@ export default function App() {
       // Test: Khi có lỗi đồng bộ, banner hiển thị rõ lý do cụ thể
       const rawMsg = error instanceof Error ? error.message : (error?.message || error?.details || 'Không thể đồng bộ lúc này')
       const message = String(rawMsg).replace(/\.+$/, '')
+      lastSyncErrorRef.current = message
       if (message.toLowerCase().includes('conflict') || message.toLowerCase().includes('changed')) {
         setConflictOperation(currentOperation)
         setSyncNotice('Sổ đã thay đổi trên thiết bị khác. Chọn cách xử lý trước khi tiếp tục đồng bộ.')
       } else {
         setSyncNotice(isOnline ? `Lỗi đồng bộ: ${message}. Dữ liệu vẫn được lưu trên thiết bị.` : 'Đang offline. Thay đổi vẫn được lưu trên thiết bị và sẽ đồng bộ khi có mạng.')
       }
+      return false
     } finally { syncingRef.current = false; setSyncing(false); setPendingCount((await readQueue()).length) }
   }, [conflictOperation, flashSavedStatus, isOnline, refreshMonthlyTotals, session])
 
@@ -1067,12 +1178,13 @@ export default function App() {
 
   const selectedPeriod = ledger.periods.find((period) => period.status === 'open') ?? [...ledger.periods].sort((a, b) => b.startDate.localeCompare(a.startDate))[0]
   const activeMembers = ledger.members.filter((member) => member.active)
+  const allParticipants: Member[] = [...ledger.members, ...(ledger.periodGuests ?? [])]
   const balances = getBalances(ledger)
   // NOTE(VI): Lý do: Ẩn thành viên có số dư 0đ ở phần Số dư hiện tại theo yêu cầu người dùng
   // Trước: calculationMembers lọc theo financiallyInvolved (ai từng chi tiêu/chia tiền thì luôn hiển thị kể cả khi số dư đã về 0đ)
   // Sau: Chỉ hiển thị các thành viên có số dư khác 0 (balances.get(member.id) !== 0); thành viên có số dư 0đ sẽ tự động được ẩn
   // Test: Thành viên chuyển tiền xong về 0đ -> lập tức ẩn khỏi Số dư hiện tại, chỉ hiện những ai còn nợ (-) hoặc cần nhận (+)
-  const calculationMembers = activeMembers.filter((member) => (balances.get(member.id) ?? 0) !== 0)
+  const calculationMembers = allParticipants.filter((member) => member.active && (balances.get(member.id) ?? 0) !== 0)
   const suggestions = suggestSettlements(ledger)
   const unpaidTotal = getUnpaidTotal(ledger)
   const periodSettlements = ledger.settlements
@@ -1178,21 +1290,42 @@ export default function App() {
   // Test: Mở app -> app load bình thường không bị màn hình lỗi; bấm In bill in đúng kỳ theo logic
   const billData: { expenses: Expense[]; subtitle: string } = (() => {
     if (activeFilterCount > 0) {
-      let subtitle = 'Các khoản chi theo bộ lọc'
+      const descriptions: string[] = []
+      if (expenseFilters.category) descriptions.push(`danh mục ${expenseFilters.category}`)
+      if (expenseFilters.keyword.trim()) descriptions.push(`tên khoản chi ${expenseFilters.keyword.trim()}`)
+      if (expenseFilters.fromDate || expenseFilters.toDate) {
+        const dateRange = expenseFilters.fromDate && expenseFilters.toDate
+          ? `từ ${formatDate(expenseFilters.fromDate)} đến ${formatDate(expenseFilters.toDate)}`
+          : expenseFilters.fromDate
+            ? `từ ngày ${formatDate(expenseFilters.fromDate)}`
+            : `đến ngày ${formatDate(expenseFilters.toDate)}`
+        descriptions.push(dateRange)
+      }
       if (expenseFilters.periodId) {
         if (expenseFilters.periodId === 'all') {
-          subtitle = 'Toàn bộ các kỳ'
+          descriptions.push('toàn bộ các kỳ')
         } else {
           const found = ledger.periods.find((p) => p.id === expenseFilters.periodId)
           if (found) {
-            subtitle = found.status === 'open'
-              ? 'Kỳ hiện tại'
-              : found.endDate
-                ? `${formatDate(found.startDate)} – ${formatDate(found.endDate)}`
-                : `Từ ${formatDate(found.startDate)}`
+            descriptions.push(found.status === 'open'
+              ? 'kỳ hiện tại'
+              : found.endDate || found.settledAt
+                ? `kỳ chốt sổ ngày ${formatDate(found.endDate ?? found.settledAt!)}`
+                : `kỳ từ ${formatDate(found.startDate)}`)
           }
         }
       }
+      if (expenseFilters.payerId) {
+        const payer = allParticipants.find((member) => member.id === expenseFilters.payerId)
+        if (payer) descriptions.push(`người trả ${participantDisplayName(payer, ledger)}`)
+      }
+      if (expenseFilters.memberId) {
+        const participant = allParticipants.find((member) => member.id === expenseFilters.memberId)
+        if (participant) descriptions.push(`có ${participantDisplayName(participant, ledger)} tham gia`)
+      }
+      const subtitle = descriptions.length
+        ? `Các khoản chi theo bộ lọc: ${descriptions.join(', ')}`
+        : 'Các khoản chi theo bộ lọc'
       // NOTE(VI): Lý do: Sắp xếp hóa đơn in bill theo đúng trình tự thời gian diễn ra thực tế (ngược lại chuẩn xác 100% với danh sách Lịch sử chi tiêu trên App).
       // Ngày: từ cũ đến mới (a.date -> b.date).
       // Trong ngày: khoản nào thêm trước/chi trước in trước, khoản nào thêm sau/chi sau in sau ((a.createdAt ?? a.updatedAt).localeCompare(b.createdAt ?? b.updatedAt)).
@@ -1230,7 +1363,8 @@ export default function App() {
   async function saveExpense(expense: Expense, previous?: Expense) {
     if (!ledger) return
     try {
-      const splitMemberIds = expense.splits.filter((s) => s.amount > 0).map((s) => s.memberId)
+      const permanentMemberIds = new Set(ledger.members.map((member) => member.id))
+      const splitMemberIds = expense.splits.filter((s) => s.amount > 0 && permanentMemberIds.has(s.memberId)).map((s) => s.memberId)
       if (splitMemberIds.length > 0) {
         localStorage.setItem('expense-split-member-ids', JSON.stringify(splitMemberIds))
       }
@@ -1269,30 +1403,49 @@ export default function App() {
     await commitOperation(operation, (current) => ({ ...current, expenses: current.expenses.filter((item) => item.id !== expense.id) }))
   }
 
-  async function recordSettlement(fromMemberId: string, toMemberId: string, amount: number, periodId: string) {
-    const settlement: Settlement = { id: makeId(), fromMemberId, toMemberId, amount, date: today(), note: '', periodId, updatedAt: new Date().toISOString() }
+  async function addPeriodGuest(name: string): Promise<PeriodGuest> {
+    if (!ledger) throw new Error('Chưa tải được sổ chi tiêu.')
+    const period = ledger.periods.find((item) => item.status === 'open')
+    if (!period) throw new Error('Không có kỳ đang mở để thêm khách.')
+    const normalizedName = name.trim()
+    if (!normalizedName) throw new Error('Hãy nhập tên khách.')
+    const existing = (ledger.periodGuests ?? []).find((guest) => guest.periodId === period.id && guest.name.trim().toLocaleLowerCase('vi-VN') === normalizedName.toLocaleLowerCase('vi-VN'))
+    if (existing) return existing
+    const guest: PeriodGuest = {
+      id: makeId(), groupId: ledger.id, periodId: period.id, name: normalizedName,
+      sortOrder: ledger.members.length + (ledger.periodGuests ?? []).filter((item) => item.periodId === period.id).length,
+      active: true, isTemporary: true, createdAt: new Date().toISOString(),
+    }
+    const operation: Operation = { opId: makeId(), kind: 'period_guest_upsert', record: guest }
+    await commitOperation(operation, (current) => ({ ...current, periodGuests: [...(current.periodGuests ?? []), guest] }))
+    return guest
+  }
+
+  async function recordSettlement(fromMemberId: string, toMemberId: string, amount: number, periodId: string, fromType: 'member' | 'guest' = 'member', toType: 'member' | 'guest' = 'member') {
+    const hasGuest = fromType === 'guest' || toType === 'guest'
+    const settlement: Settlement = { id: makeId(), fromMemberId, toMemberId, fromType, toType, storage: hasGuest ? 'guest' : undefined, amount, date: today(), note: '', periodId, updatedAt: new Date().toISOString() }
     await commitOperation({ opId: makeId(), kind: 'settlement_upsert', record: settlement }, (current) =>
       markClosedPeriodsSettled({ ...current, settlements: [settlement, ...current.settlements] }))
     setSettlementHistoryPage(1)
     showToast('Ghi nhận chuyển tiền thành công')
   }
 
-  function requestSettlementConfirmation(fromMemberId: string, toMemberId: string, amount: number, periodId: string) {
-    setPendingSettlement({ fromMemberId, toMemberId, amount, periodId })
+  function requestSettlementConfirmation(fromMemberId: string, toMemberId: string, amount: number, periodId: string, fromType: 'member' | 'guest' = 'member', toType: 'member' | 'guest' = 'member') {
+    setPendingSettlement({ fromMemberId, toMemberId, fromType, toType, amount, periodId })
     setModal('confirm_settlement')
   }
 
   async function confirmPendingSettlement(actualAmount?: number) {
     if (!pendingSettlement) return
     const finalAmount = actualAmount && actualAmount > 0 ? actualAmount : pendingSettlement.amount
-    await recordSettlement(pendingSettlement.fromMemberId, pendingSettlement.toMemberId, finalAmount, pendingSettlement.periodId)
+    await recordSettlement(pendingSettlement.fromMemberId, pendingSettlement.toMemberId, finalAmount, pendingSettlement.periodId, pendingSettlement.fromType, pendingSettlement.toType)
     setPendingSettlement(null); setModal(null)
   }
 
   async function confirmDeleteSettlement() {
     if (!pendingSettlementDelete) return
     const settlementId = pendingSettlementDelete.id
-    await commitOperation({ opId: makeId(), kind: 'settlement_delete', recordId: settlementId }, (current) => ({
+    await commitOperation({ opId: makeId(), kind: 'settlement_delete', recordId: settlementId, storage: pendingSettlementDelete.storage }, (current) => ({
       ...current,
       settlements: current.settlements.filter((settlement) => settlement.id !== settlementId),
     }))
@@ -1378,7 +1531,22 @@ export default function App() {
     const nextName = groupName !== undefined ? (groupName.trim() || ledger.name) : ledger.name; const nextOwnerAvatar = ownerAvatarUrl !== undefined ? ownerAvatarUrl : ledger.ownerAvatarUrl; const updated: Ledger = { ...ledger, name: nextName, members, ownerAvatarUrl: nextOwnerAvatar }
     setLedger(updated); await writeLedger(updated)
     setUserLedgers((prev) => prev.map((item) => item.id === updated.id ? { ...item, name: updated.name } : item))
-    if (isCloudConfigured) await queueOperation({ opId: makeId(), kind: 'members_update', groupName: updated.name, members, ownerAvatarUrl: updated.ownerAvatarUrl, groupId: updated.id })
+    let operationId: string | null = null
+    if (isCloudConfigured) {
+      operationId = makeId()
+      await queueOperation({ opId: operationId, kind: 'members_update', groupName: updated.name, members, ownerAvatarUrl: updated.ownerAvatarUrl, groupId: updated.id })
+    }
+    if (isCloudConfigured && isOnline && session) {
+      lastSyncErrorRef.current = ''
+      const syncSucceeded = await processQueue()
+      const stillPending = (await readQueue()).some((operation) => operation.opId === operationId)
+      if (!syncSucceeded || stillPending) {
+        const detail = lastSyncErrorRef.current
+        throw new Error(detail
+          ? `Không đồng bộ được lên Supabase: ${detail}`
+          : 'Thông tin vẫn nằm trên thiết bị nhưng chưa đồng bộ lên Supabase. Vui lòng thử Lưu lại.')
+      }
+    }
     setPendingCount((await readQueue()).length)
     if (isCloudConfigured && !isOnline) setSyncNotice('Tên đã lưu trên thiết bị. Sẽ đồng bộ khi có mạng.')
   }
@@ -1533,7 +1701,7 @@ export default function App() {
               Trước: Có p phụ đề; nút bị co rớt chữ Lọc xuống dòng; tiêu đề bọc trong div thừa gây lệch hàng
               Sau: Tiêu đề h2 trực tiếp trong panel-heading với align-items: center; nút có thẻ span và white-space: nowrap
               Test: Xem phần Lịch sử chi tiêu -> Tiêu đề gọn gàng, căn thẳng hàng ngang tuyệt đối với 2 nút In bill và Lọc */}
-          <CurrentMoneyOverview members={calculationMembers} balances={balances} />
+          <CurrentMoneyOverview members={calculationMembers} balances={balances} ledger={ledger} />
 
           {/* NOTE(VI): Lý do: Phân quyền - Chỉ chủ sổ mới được click vào kỳ chi tiêu hiện tại để mở chức năng chốt sổ
               Trước: Bất kỳ ai vào sổ đều click được vào kỳ hiện tại và bấm chốt sổ
@@ -1619,8 +1787,8 @@ export default function App() {
                     ledger={ledger}
                     groupName={ledger.name}
                     suggestions={suggestions}
-                    members={ledger.members}
-                    onRecord={(from, to, amount) => requestSettlementConfirmation(from, to, amount, ledger.periods.find((period) => period.status === 'open')?.id ?? '')}
+                    members={allParticipants}
+                    onRecord={(from, to, amount, fromType, toType) => requestSettlementConfirmation(from, to, amount, ledger.periods.find((period) => period.status === 'open')?.id ?? '', fromType, toType)}
                   />
                 </div>
 
@@ -1647,7 +1815,7 @@ export default function App() {
                   Trước: Không có tìm kiếm theo tên; Kỳ hiện tại có thời gian trong ngoặc; Kỳ vừa chốt có chữ 'Kỳ vừa chốt: ' và '(Đã chốt)'
                   Sau: Thêm ô 'Tìm theo tên khoản chi' (chỉ tìm trong trường title); 'Kỳ hiện tại' gọn gàng; Các kỳ đã chốt hiển thị trực tiếp khoảng thời gian 'startDate – endDate'
                   Test: Mở bộ lọc -> Gõ tên khoản chi -> lọc chính xác; Mở dropdown kỳ chốt sổ -> Thấy 'Kỳ hiện tại' và các khoảng thời gian rõ ràng, tinh tế */}
-              <label style={{ gridColumn: 'span 2' }}>Tìm theo tên khoản chi
+              <label>Tìm theo tên khoản chi
                 <input
                   type="text"
                   placeholder="Nhập tên khoản chi..."
@@ -1655,6 +1823,7 @@ export default function App() {
                   onChange={(event) => setExpenseFilters({ ...expenseFilters, keyword: event.target.value })}
                 />
               </label>
+              <label>Danh mục<select value={expenseFilters.category} onChange={(event) => setExpenseFilters({ ...expenseFilters, category: event.target.value })}><option value="">Tất cả danh mục</option>{categories.map((category) => <option key={category} value={category}>{category}</option>)}</select></label>
               <label style={{ gridColumn: 'span 2' }}>Kỳ chốt sổ
                 <select value={expenseFilters.periodId} onChange={(event) => setExpenseFilters({ ...expenseFilters, periodId: event.target.value })}>
                   <option value="">Kỳ hiện tại & kỳ vừa chốt (mặc định)</option>
@@ -1662,22 +1831,21 @@ export default function App() {
                   {openPeriod && <option value={openPeriod.id}>Kỳ hiện tại</option>}
                   {closedPeriods.map((period) => (
                     <option key={period.id} value={period.id}>
-                      {period.endDate ? `${formatDate(period.startDate)} – ${formatDate(period.endDate)}` : `Từ ${formatDate(period.startDate)}`}
+                      {period.endDate || period.settledAt ? formatDate(period.endDate ?? period.settledAt!) : `Từ ${formatDate(period.startDate)}`}
                     </option>
                   ))}
                 </select>
               </label>
               <label>Từ ngày<input type="date" value={expenseFilters.fromDate} onChange={(event) => setExpenseFilters({ ...expenseFilters, fromDate: event.target.value })} /></label>
               <label>Đến ngày<input type="date" value={expenseFilters.toDate} onChange={(event) => setExpenseFilters({ ...expenseFilters, toDate: event.target.value })} /></label>
-              <label style={{ gridColumn: 'span 2' }}>Danh mục<select value={expenseFilters.category} onChange={(event) => setExpenseFilters({ ...expenseFilters, category: event.target.value })}><option value="">Tất cả danh mục</option>{categories.map((category) => <option key={category} value={category}>{category}</option>)}</select></label>
-              <label>Người trả<select value={expenseFilters.payerId} onChange={(event) => setExpenseFilters({ ...expenseFilters, payerId: event.target.value })}><option value="">Tất cả người trả</option>{ledger.members.map((member) => <option key={member.id} value={member.id}>{member.name}</option>)}</select></label>
-              <label>Thành viên<select value={expenseFilters.memberId} onChange={(event) => setExpenseFilters({ ...expenseFilters, memberId: event.target.value })}><option value="">Tất cả thành viên</option>{ledger.members.map((member) => <option key={member.id} value={member.id}>{member.name}</option>)}</select></label>
+              <label>Người trả<select value={expenseFilters.payerId} onChange={(event) => setExpenseFilters({ ...expenseFilters, payerId: event.target.value })}><option value="">Tất cả người trả</option>{allParticipants.map((member) => <option key={member.id} value={member.id}>{member.name}</option>)}</select></label>
+              <label>Thành viên<select value={expenseFilters.memberId} onChange={(event) => setExpenseFilters({ ...expenseFilters, memberId: event.target.value })}><option value="">Tất cả thành viên</option>{allParticipants.map((member) => <option key={member.id} value={member.id}>{member.name}</option>)}</select></label>
             </div><div className="filters-footer"><span>{filteredExpenses.length} khoản phù hợp</span><button disabled={activeFilterCount === 0} onClick={() => setExpenseFilters({ keyword: '', fromDate: '', toDate: '', category: '', memberId: '', periodId: '', payerId: '' })}>Xóa bộ lọc</button></div></div>}
             {/* NOTE(VI): Lý do: Giữ nguyên quy tắc khi thêm mới (khoản thêm mới đưa lên đầu ngày/ngày mới), nhưng khi sửa khoản chi thì giữ nguyên vị trí cũ không đưa lên đầu theo yêu cầu người dùng
                 Trước: Sắp xếp theo b.updatedAt -> khi sửa khoản chi thì updatedAt đổi mới nhất, làm khoản đó nhảy lên đầu danh sách
                 Sau: Sắp xếp theo b.date desc rồi đến (b.createdAt ?? b.updatedAt ?? '') desc -> khi thêm mới có createdAt mới nhất nên vẫn lên đầu; khi sửa thì createdAt giữ nguyên vị trí ban đầu không bị nhảy
                 Test: Thêm khoản chi mới -> hiển thị trên cùng; bấm Sửa 1 khoản chi ở giữa danh sách và Lưu -> khoản chi vẫn đứng yên đúng vị trí đó */}
-            <ExpenseList key={JSON.stringify(expenseFilters)} expenses={[...filteredExpenses].sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt ?? b.updatedAt ?? '').localeCompare(a.createdAt ?? a.updatedAt ?? '') || b.id.localeCompare(a.id))} members={ledger.members} periods={ledger.periods} onEdit={(expense) => { setEditing(expense); setModal('expense') }} onDelete={(expense) => void deleteExpense(expense)} onView={(expense) => setViewingExpense(expense)} emptyText={activeFilterCount ? 'Không tìm thấy khoản chi phù hợp với bộ lọc.' : (ledger.expenses.length ? 'Chưa có khoản chi nào trong kỳ này và kỳ vừa chốt.' : 'Chưa có khoản chi nào. Thêm khoản chi đầu tiên nhé.')} />
+            <ExpenseList key={JSON.stringify(expenseFilters)} expenses={[...filteredExpenses].sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt ?? b.updatedAt ?? '').localeCompare(a.createdAt ?? a.updatedAt ?? '') || b.id.localeCompare(a.id))} members={allParticipants} periods={ledger.periods} onEdit={(expense) => { setEditing(expense); setModal('expense') }} onDelete={(expense) => void deleteExpense(expense)} onView={(expense) => setViewingExpense(expense)} emptyText={activeFilterCount ? 'Không tìm thấy khoản chi phù hợp với bộ lọc.' : (ledger.expenses.length ? 'Chưa có khoản chi nào trong kỳ này và kỳ vừa chốt.' : 'Chưa có khoản chi nào. Thêm khoản chi đầu tiên nhé.')} />
           </section>
 
       </div>
@@ -1686,18 +1854,21 @@ export default function App() {
     {modal === 'expense' && (
       <ExpenseModal
         members={activeMembers}
+        periodGuests={(ledger.periodGuests ?? []).filter((guest) => guest.periodId === (editing?.periodId ?? openPeriod?.id))}
+        canAddGuest={!editing || editing.periodId === openPeriod?.id}
         initial={editing}
         lastExpenseMemberIds={[...ledger.expenses]
           .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || b.date.localeCompare(a.date))[0]
           ?.splits.filter((s) => s.amount > 0)
           .map((s) => s.memberId)}
         minDate={ledger.periods.find((period) => period.id === (editing?.periodId ?? ledger.periods.find((item) => item.status === 'open')?.id))?.startDate}
+        onAddGuest={addPeriodGuest}
         onClose={() => { setModal(null); setEditing(null) }}
         onSave={(expense) => void saveExpense(expense, editing ?? undefined)}
       />
     )}
-    {modal === 'confirm_settlement' && pendingSettlement && <ConfirmSettlementModal from={ledger.members.find((member) => member.id === pendingSettlement.fromMemberId)?.name ?? 'Thành viên'} to={ledger.members.find((member) => member.id === pendingSettlement.toMemberId)?.name ?? 'Thành viên'} amount={pendingSettlement.amount} onClose={() => { setPendingSettlement(null); setModal(null) }} onConfirm={confirmPendingSettlement} />}
-    {pendingSettlementDelete && <ConfirmDeleteSettlementModal from={ledger.members.find((member) => member.id === pendingSettlementDelete.fromMemberId)?.name ?? 'Thành viên'} to={ledger.members.find((member) => member.id === pendingSettlementDelete.toMemberId)?.name ?? 'Thành viên'} amount={pendingSettlementDelete.amount} onClose={() => setPendingSettlementDelete(null)} onConfirm={confirmDeleteSettlement} />}
+    {modal === 'confirm_settlement' && pendingSettlement && <ConfirmSettlementModal from={allParticipants.find((member) => member.id === pendingSettlement.fromMemberId)?.name ?? 'Thành viên'} to={allParticipants.find((member) => member.id === pendingSettlement.toMemberId)?.name ?? 'Thành viên'} amount={pendingSettlement.amount} onClose={() => { setPendingSettlement(null); setModal(null) }} onConfirm={confirmPendingSettlement} />}
+    {pendingSettlementDelete && <ConfirmDeleteSettlementModal from={allParticipants.find((member) => member.id === pendingSettlementDelete.fromMemberId)?.name ?? 'Thành viên'} to={allParticipants.find((member) => member.id === pendingSettlementDelete.toMemberId)?.name ?? 'Thành viên'} amount={pendingSettlementDelete.amount} onClose={() => setPendingSettlementDelete(null)} onConfirm={confirmDeleteSettlement} />}
     {showClosePeriodConfirm && selectedPeriod && (
       <ConfirmClosePeriodModal
         startDate={selectedPeriod.startDate}
@@ -1706,11 +1877,11 @@ export default function App() {
         onConfirm={closeCurrentPeriod}
       />
     )}
-    {showBillModal && <BillModal groupName={ledger.name} expenses={billData.expenses} members={ledger.members} subtitle={billData.subtitle} ledger={ledger} onClose={() => setShowBillModal(false)} showToast={showToast} />}
+    {showBillModal && <BillModal groupName={ledger.name} expenses={billData.expenses} members={allParticipants} subtitle={billData.subtitle} ledger={ledger} includePriorBalances={activeFilterCount === 0} onClose={() => setShowBillModal(false)} showToast={showToast} />}
     {viewingExpense && (
       <ExpenseDetailModal
         expense={viewingExpense}
-        members={ledger.members}
+        members={allParticipants}
         periods={ledger.periods}
         onClose={() => setViewingExpense(null)}
       />
@@ -1755,14 +1926,24 @@ export default function App() {
           sortOrder: Math.max(-1, ...ledger.members.map((member) => member.sortOrder)) + 1,
           active: true,
           email: memberEmail ? memberEmail.toLowerCase().trim() : null,
+          paymentInfoConfigured: true,
         }
         await updateMembers([...ledger.members, newMember], ledger.name)
         showToast('Thêm thành viên thành công')
       }}
-      onUpdateMember={async (memberId, newName, memberEmail) => {
+      onUpdateMember={async (memberId, newName, memberEmail, paymentDetails) => {
         const updatedMembers = ledger.members.map((member) =>
           member.id === memberId
-            ? { ...member, name: newName, email: memberEmail ? memberEmail.toLowerCase().trim() : null }
+            ? {
+                ...member,
+                name: newName,
+                email: memberEmail ? memberEmail.toLowerCase().trim() : null,
+                ...paymentDetails,
+                bankName: paymentDetails.bankName?.trim().toLocaleUpperCase('vi-VN') || null,
+                accountHolder: paymentDetails.accountHolder?.trim().toLocaleUpperCase('vi-VN') || null,
+                accountNumber: paymentDetails.accountNumber?.trim() || null,
+                paymentInfoConfigured: true,
+              }
             : member
         )
         await updateMembers(updatedMembers, ledger.name)
@@ -1832,7 +2013,7 @@ export default function App() {
     )}
     {showSettlementHistoryModal && (
       <SettlementHistoryModal
-        members={ledger.members}
+        members={allParticipants}
         settlements={periodSettlements}
         filteredSettlements={filteredSettlements}
         visibleSettlements={visibleSettlements}
@@ -1900,12 +2081,39 @@ function PaginationControls({ page, pageCount, total, onPageChange }: { page: nu
 // 4. Mã QR: Cập nhật hình ảnh mã QR ngân hàng Techcombank gọn gàng, giữ nguyên toàn bộ thông tin tài khoản
 // 5. Cuối bill: Bỏ phần cảm ơn và mã vạch gạch đứng, bill kết thúc gọn gàng ngay sau mã QR
 // Test: Mở Bill -> Thấy bill gọn sạch chuẩn phiếu in nhiệt, các đường gạch đứt sắc nét, 3 nút bấm nằm thẳng 1 hàng; bấm "Sao chép ảnh bill" rồi dán vào Zalo/Messenger hiển thị ảnh hoàn chỉnh
+function ReceiptPaymentDetails({ recipients }: { recipients: Member[] }) {
+  if (!recipients.length) return null
+  return <div className="receipt-payment-section">
+    <div className="receipt-section-title">THÔNG TIN CHUYỂN KHOẢN</div>
+    {recipients.map((member) => {
+      const bankName = member.bankName?.trim().toLocaleUpperCase('vi-VN')
+      const accountHolder = member.accountHolder?.trim().toLocaleUpperCase('vi-VN')
+      const accountNumber = member.accountNumber?.trim()
+      const qrDataUrl = member.paymentQrDataUrl
+      const hasTextInfo = Boolean(bankName || accountHolder || accountNumber)
+      return <div className="receipt-payee-card" key={member.id}>
+        <div className="receipt-payee-name">Người nhận: <b>{member.name}</b></div>
+        {hasTextInfo && <div className="receipt-bank-card">
+          {bankName && <div>Ngân hàng: <b>{bankName}</b></div>}
+          {accountHolder && <div>Chủ tài khoản: <b>{accountHolder}</b></div>}
+          {accountNumber && <div>Số tài khoản: <b className="receipt-account-number">{accountNumber}</b></div>}
+        </div>}
+        {qrDataUrl && <div className="receipt-qr-wrap">
+          <img src={qrDataUrl} alt={`Mã QR chuyển khoản của ${member.name}`} className="receipt-qr-code" />
+          <div className="receipt-qr-hint">Quét mã QR của {member.name} để chuyển khoản</div>
+        </div>}
+      </div>
+    })}
+  </div>
+}
+
 function BillModal({
   groupName: _groupName,
   expenses,
   members,
   subtitle = 'Tổng hợp các khoản chi.',
   ledger,
+  includePriorBalances = false,
   onClose,
   showToast,
 }: {
@@ -1914,6 +2122,7 @@ function BillModal({
   members: Member[]
   subtitle?: string
   ledger?: Ledger
+  includePriorBalances?: boolean
   onClose: () => void
   showToast?: (msg: string) => void
 }) {
@@ -1925,7 +2134,13 @@ function BillModal({
   const chunkRefs = useRef<(HTMLDivElement | null)[]>([])
 
   const total = expenses.reduce((sum, expense) => sum + expense.amount, 0)
+  const billTitle = includePriorBalances ? 'PHIẾU THANH TOÁN' : 'PHIẾU THANH TOÁN THEO BỘ LỌC'
+  const totalHeading = includePriorBalances ? 'TỔNG CHI TIÊU KỲ NÀY' : 'TỔNG CHI TIÊU'
   const memberName = (id: string) => members.find((member) => member.id === id)?.name ?? 'Thành viên'
+  const transferName = (id: string) => {
+    const participant = members.find((member) => member.id === id)
+    return participant ? participantDisplayName(participant, ledger) : 'Thành viên'
+  }
 
   // NOTE(VI): Lý do: Cắt danh sách khoản chi thành từng nhóm tối đa 10 hóa đơn/ảnh theo yêu cầu người dùng
   // Trước: Toàn bộ khoản chi nằm trên 1 ảnh dài duy nhất, nếu nhiều hóa đơn (ví dụ 45) thì ảnh rất dài và zoom khó đọc
@@ -1983,16 +2198,31 @@ function BillModal({
   // Sau: Tự động tính toán số tiền cần chuyển (Ai trả ai bao nhiêu) và đặt ngay trước mục Thông tin chuyển khoản ở đầu bill
   // Test: Mở bill -> Thấy rõ mục "SỐ TIỀN CẦN CHUYỂN" (ví dụ: Kha trả Thương: 183.000 đ) ngay trên khung mã QR
   const transferSuggestions = useMemo(() => {
+    if (includePriorBalances && ledger) {
+      return suggestSettlements(ledger).map((suggestion) => {
+        const from = members.find((member) => member.id === suggestion.fromMemberId)
+        const to = members.find((member) => member.id === suggestion.toMemberId)
+        const breakdown = getMemberDebtBreakdown(ledger, suggestion.fromMemberId)
+        return {
+          fromName: from ? participantDisplayName(from, ledger) : 'Thành viên',
+          toName: to ? participantDisplayName(to, ledger) : 'Thành viên',
+          toMemberId: suggestion.toMemberId,
+          amount: suggestion.amount,
+          note: breakdown.note ?? undefined,
+          pastDebt: breakdown.pastBalance < 0 ? -breakdown.pastBalance : undefined,
+        }
+      })
+    }
     const creditors = memberBreakdown
-      .map((m) => ({ memberId: m.id, name: m.name, amount: m.paid - m.share }))
+      .map((m) => ({ memberId: m.id, name: transferName(m.id), amount: m.paid - m.share }))
       .filter((x) => x.amount > 0)
       .sort((a, b) => b.amount - a.amount)
     const debtors = memberBreakdown
-      .map((m) => ({ memberId: m.id, name: m.name, amount: m.share - m.paid }))
+      .map((m) => ({ memberId: m.id, name: transferName(m.id), amount: m.share - m.paid }))
       .filter((x) => x.amount > 0)
       .sort((a, b) => b.amount - a.amount)
 
-    const list: { fromName: string; toName: string; amount: number; note?: string }[] = []
+    const list: { fromName: string; toName: string; toMemberId: string; amount: number; note?: string; pastDebt?: number }[] = []
     let d = 0
     let c = 0
     const dList = debtors.map((x) => ({ ...x }))
@@ -2000,8 +2230,8 @@ function BillModal({
     while (d < dList.length && c < cList.length) {
       const amount = Math.min(dList[d].amount, cList[c].amount)
       if (amount > 0) {
-        const breakdown = ledger ? getMemberDebtBreakdown(ledger, dList[d].memberId) : { note: '' }
-        list.push({ fromName: dList[d].name, toName: cList[c].name, amount, note: breakdown.note ?? undefined })
+        const breakdown = includePriorBalances && ledger ? getMemberDebtBreakdown(ledger, dList[d].memberId) : { note: null, pastBalance: 0 }
+        list.push({ fromName: dList[d].name, toName: cList[c].name, toMemberId: cList[c].memberId, amount, note: breakdown.note ?? undefined, pastDebt: breakdown.pastBalance < 0 ? -breakdown.pastBalance : undefined })
       }
       dList[d].amount -= amount
       cList[c].amount -= amount
@@ -2009,12 +2239,21 @@ function BillModal({
       if (cList[c].amount <= 0) c++
     }
     return list
-  }, [memberBreakdown, ledger])
+  }, [memberBreakdown, ledger, members, includePriorBalances])
+
+  const paymentRecipients = useMemo(() => {
+    const recipientIds = [...new Set(transferSuggestions.map((suggestion) => suggestion.toMemberId))]
+    return recipientIds
+      .map((id) => members.find((member) => member.id === id))
+      .filter((member): member is Member => Boolean(member))
+      .map(getMemberPaymentInfo)
+      .filter((member) => Boolean(member.bankName?.trim() || member.accountHolder?.trim() || member.accountNumber?.trim() || member.paymentQrDataUrl))
+  }, [transferSuggestions, members])
 
   const billText = useMemo(() => {
     return [
       `----------------------------------------`,
-      `          PHIẾU THANH TOÁN`,
+      `          ${billTitle}`,
       `----------------------------------------`,
       ...(subtitle ? [`Kỳ: ${subtitle}`] : []),
       `Ngày lập : ${formatDate(today())}`,
@@ -2024,11 +2263,17 @@ function BillModal({
       ...(transferSuggestions.length
         ? transferSuggestions.map((s) => `• ${s.fromName} chuyển ${s.toName}: ${money(s.amount)}${s.note ? ` (${s.note})` : ''}`)
         : [`• Đã cân bằng số dư (0 đ)`]),
-      `----------------------------------------`,
-      `THÔNG TIN CHUYỂN KHOẢN:`,
-      `Ngân hàng : TECHCOMBANK`,
-      `Chủ TK    : LE THI LY THUONG`,
-      `Số TK     : 1903 8123 1750 16`,
+      ...(paymentRecipients.length ? [
+        `----------------------------------------`,
+        `THÔNG TIN CHUYỂN KHOẢN:`,
+        ...paymentRecipients.flatMap((member) => [
+          `Người nhận: ${member.name}`,
+          ...(member.bankName?.trim() ? [`Ngân hàng : ${member.bankName.trim().toLocaleUpperCase('vi-VN')}`] : []),
+          ...(member.accountHolder?.trim() ? [`Chủ TK    : ${member.accountHolder.trim().toLocaleUpperCase('vi-VN')}`] : []),
+          ...(member.accountNumber?.trim() ? [`Số TK     : ${member.accountNumber.trim()}`] : []),
+          ...(member.paymentQrDataUrl ? [`Mã QR     : Có trong ảnh bill`] : []),
+        ]),
+      ] : []),
       `----------------------------------------`,
       `DANH SÁCH KHOẢN CHI:`,
       ...dateGroups.flatMap((group) => [
@@ -2059,7 +2304,7 @@ function BillModal({
       ...memberBreakdown.map((m) => `• ${m.name}: ${money(m.share)}${m.paid > 0 ? ` (Đã chi trước: ${money(m.paid)})` : ''}`),
       `----------------------------------------`,
     ].join('\n')
-  }, [subtitle, expenses, total, dateGroups, memberBreakdown, transferSuggestions])
+  }, [subtitle, expenses, total, dateGroups, memberBreakdown, transferSuggestions, paymentRecipients])
 
   async function prepareReceiptRenderOptions(node: HTMLElement) {
     const imgs = Array.from(node.querySelectorAll('img'))
@@ -2145,8 +2390,8 @@ function BillModal({
     const options = await prepareReceiptRenderOptions(node)
     const canvas = await toCanvas(node, options)
 
-    const qrEl = node.querySelector('.receipt-qr-code') as HTMLElement | null
-    if (qrEl) {
+    const qrElements = Array.from(node.querySelectorAll('.receipt-qr-code')) as HTMLImageElement[]
+    for (const qrEl of qrElements) {
       try {
         const width = options.width || 375
         const height = options.height || 600
@@ -2209,7 +2454,7 @@ function BillModal({
         const ctx = canvas.getContext('2d')
         if (ctx) {
           const qrImg = new Image()
-          qrImg.src = QR_PAYMENT_DATA_URL
+          qrImg.src = qrEl.src
           if (qrImg.decode) {
             try {
               await qrImg.decode()
@@ -2379,7 +2624,7 @@ function BillModal({
         <div ref={receiptRef} className="thermal-receipt-paper bill-printable">
           {/* Header phong cách bill siêu thị / in nhiệt - Đã bỏ SỔ CHI TIÊU NHÓM và Tên nhóm */}
           <div className="receipt-header">
-            <div className="receipt-doc-name">PHIẾU THANH TOÁN</div>
+            <div className="receipt-doc-name">{billTitle}</div>
             {subtitle && <div className="receipt-subtitle">{subtitle}</div>}
             <div className="receipt-meta">Ngày tính: {formatDate(today())}</div>
           </div>
@@ -2396,7 +2641,7 @@ function BillModal({
               <b>{expenses.length} khoản</b>
             </div>
             <div className="receipt-total-line">
-              <span>TỔNG CHI TIÊU KỲ NÀY:</span>
+              <span>{totalHeading}:</span>
               <strong className="receipt-grand-total">{money(total)}</strong>
             </div>
           </div>
@@ -2414,7 +2659,7 @@ function BillModal({
                 <div key={idx} className="receipt-transfer-row">
                   <span className="receipt-transfer-names">
                     • <b>{s.fromName}</b> chuyển <b>{s.toName}</b>:
-                    {s.note && <small className="receipt-transfer-note">{s.note}</small>}
+                    {s.note && <small className="receipt-transfer-note">{s.pastDebt ? <>Kỳ cũ còn <b>{money(s.pastDebt)}</b></> : s.note}</small>}
                   </span>
                   <strong className="receipt-transfer-amount">{money(s.amount)}</strong>
                 </div>
@@ -2426,26 +2671,7 @@ function BillModal({
 
           <div className="receipt-divider light" />
 
-          {/* Mục chuyển khoản & Mã VietQR của LE THI LY THUONG - Đưa lên đầu bill */}
-          <div className="receipt-payment-section">
-            <div className="receipt-section-title">THÔNG TIN CHUYỂN KHOẢN</div>
-            <div className="receipt-bank-card">
-              <div>Ngân hàng: <b>TECHCOMBANK</b></div>
-              <div>Chủ tài khoản: <b>LE THI LY THUONG</b></div>
-              <div>Số tài khoản: <b className="receipt-account-number">1903 8123 1750 16</b></div>
-            </div>
-
-            <div className="receipt-qr-wrap">
-              <img
-                src={QR_PAYMENT_DATA_URL}
-                alt="Mã QR Chuyển tiền Techcombank - LE THI LY THUONG"
-                className="receipt-qr-code"
-              />
-              <div className="receipt-qr-hint">
-                Quét mã VietQR trên app ngân hàng để chuyển khoản nhanh
-              </div>
-            </div>
-          </div>
+          <ReceiptPaymentDetails recipients={paymentRecipients} />
 
           <div className="receipt-divider" />
 
@@ -2609,7 +2835,7 @@ function BillModal({
           className="thermal-receipt-paper bill-printable bill-chunk-paper"
         >
           <div className="receipt-header">
-            <div className="receipt-doc-name">PHIẾU THANH TOÁN</div>
+            <div className="receipt-doc-name">{billTitle}</div>
             {subtitle && <div className="receipt-subtitle">{subtitle}</div>}
             <div className="receipt-meta">Ngày tính: {formatDate(today())}</div>
           </div>
@@ -2626,7 +2852,7 @@ function BillModal({
               <b>{expenses.length} khoản</b>
             </div>
             <div className="receipt-total-line">
-              <span>TỔNG CHI TIÊU KỲ NÀY:</span>
+              <span>{totalHeading}:</span>
               <strong className="receipt-grand-total">{money(total)}</strong>
             </div>
           </div>
@@ -2641,7 +2867,7 @@ function BillModal({
                 <div key={idx} className="receipt-transfer-row">
                   <span className="receipt-transfer-names">
                     • <b>{s.fromName}</b> chuyển <b>{s.toName}</b>:
-                    {s.note && <small className="receipt-transfer-note">{s.note}</small>}
+                    {s.note && <small className="receipt-transfer-note">{s.pastDebt ? <>Kỳ cũ còn <b>{money(s.pastDebt)}</b></> : s.note}</small>}
                   </span>
                   <strong className="receipt-transfer-amount">{money(s.amount)}</strong>
                 </div>
@@ -2654,25 +2880,7 @@ function BillModal({
           <div className="receipt-divider light" />
 
           {/* THÔNG TIN CHUYỂN KHOẢN */}
-          <div className="receipt-payment-section">
-            <div className="receipt-section-title">THÔNG TIN CHUYỂN KHOẢN</div>
-            <div className="receipt-bank-card">
-              <div>Ngân hàng: <b>TECHCOMBANK</b></div>
-              <div>Chủ tài khoản: <b>LE THI LY THUONG</b></div>
-              <div>Số tài khoản: <b className="receipt-account-number">1903 8123 1750 16</b></div>
-            </div>
-
-            <div className="receipt-qr-wrap">
-              <img
-                src={QR_PAYMENT_DATA_URL}
-                alt="Mã QR Chuyển tiền Techcombank - LE THI LY THUONG"
-                className="receipt-qr-code"
-              />
-              <div className="receipt-qr-hint">
-                Quét mã VietQR trên app ngân hàng để chuyển khoản nhanh
-              </div>
-            </div>
-          </div>
+          <ReceiptPaymentDetails recipients={paymentRecipients} />
 
           {/* NOTE(VI): Lý do: Đổi footer cuối bill 1 thành "--- PHẦN 1/Y ---" đồng bộ đúng số thứ tự của chính bill
               Trước: Cuối bill 1 ghi "--- DANH SÁCH KHOẢN CHI XEM TIẾP PHẦN 2 --->"
@@ -2898,7 +3106,7 @@ function ExpenseList({
   </>
 }
 
-function CurrentMoneyOverview({ members, balances }: { members: Member[]; balances: Map<string, number> }) {
+function CurrentMoneyOverview({ members, balances, ledger }: { members: Member[]; balances: Map<string, number>; ledger: Ledger }) {
   {/* NOTE(VI): Lý do: Bỏ text "Tự cập nhật theo tất cả khoản chi và lần trả." và bỏ text "Cần trả/Sẽ nhận" ở panel Số dư hiện tại; ẩn thành viên 0đ
       Trước: Có thẻ <p> phụ đề và thẻ <small> ghi Cần trả / Sẽ nhận; thành viên 0đ vẫn hiển thị
       Sau: Bỏ thẻ <p> và <small>, chỉ giữ avatar, tên và số tiền (+/-); thành viên 0đ được ẩn đi
@@ -2906,7 +3114,7 @@ function CurrentMoneyOverview({ members, balances }: { members: Member[]; balanc
   return <section className="settlement-layout current-money-overview">
     <div className="panel balance-panel">
       <div className="panel-heading"><div><h2>Số dư hiện tại</h2></div></div>
-      <div className="balance-list">{members.length ? members.map((member, index) => { const amount = balances.get(member.id) ?? 0; return <div className="balance-row" key={member.id}><MemberAvatar member={member} index={index} /><span className="person-info"><strong>{member.name}</strong></span><strong className={`balance-amount ${amount > 0 ? 'positive' : amount < 0 ? 'negative' : ''}`}>{amount > 0 ? '+' : ''}{money(amount)}</strong></div> }) : <div className="empty-state compact"><p>Tất cả thành viên đã cân bằng số dư (0 đ).</p></div>}</div>
+      <div className="balance-list">{members.length ? members.map((member, index) => { const amount = balances.get(member.id) ?? 0; return <div className="balance-row" key={member.id}><MemberAvatar member={member} index={index} /><span className="person-info"><strong>{participantDisplayName(member, ledger)}</strong></span><strong className={`balance-amount ${amount > 0 ? 'positive' : amount < 0 ? 'negative' : ''}`}>{amount > 0 ? '+' : ''}{money(amount)}</strong></div> }) : <div className="empty-state compact"><p>Tất cả thành viên đã cân bằng số dư (0 đ).</p></div>}</div>
     </div>
 
   </section>
@@ -2927,7 +3135,7 @@ function SettlementSuggestionsPanel({
   suggestions: ReturnType<typeof suggestSettlements>
   members: Member[]
   ledger: Ledger
-  onRecord: (fromId: string, toId: string, amount: number) => void
+  onRecord: (fromId: string, toId: string, amount: number, fromType: 'member' | 'guest', toType: 'member' | 'guest') => void
   groupName?: string
   inline?: boolean
 }) {
@@ -2937,8 +3145,10 @@ function SettlementSuggestionsPanel({
     if (!suggestions.length) return ''
     return suggestions
       .map((s) => {
-        const from = members.find((m) => m.id === s.fromMemberId)?.name ?? 'Thành viên'
-        const to = members.find((m) => m.id === s.toMemberId)?.name ?? 'Thành viên'
+        const fromMember = members.find((m) => m.id === s.fromMemberId)
+        const toMember = members.find((m) => m.id === s.toMemberId)
+        const from = fromMember ? participantDisplayName(fromMember, ledger) : 'Thành viên'
+        const to = toMember ? participantDisplayName(toMember, ledger) : 'Thành viên'
         const breakdown = getMemberDebtBreakdown(ledger, s.fromMemberId)
         const noteStr = breakdown.note ? ` (${breakdown.note})` : ''
         return `${from} chuyển ${to}: ${money(s.amount)}${noteStr}`
@@ -2992,10 +3202,10 @@ function SettlementSuggestionsPanel({
             Test: Vào tab Quyết toán -> Kiểm tra mục Gợi ý chuyển tiền: hiển thị icon người chuyển, tên, chữ "trả", icon người nhận, tên người nhận */}
         <div className="suggestion-people">
           <MemberAvatar member={from} index={members.indexOf(from)} />
-          <span className="suggestion-name">{from.name}</span>
+          <span className="suggestion-name">{participantDisplayName(from, ledger)}</span>
           <span className="suggestion-verb">chuyển</span>
           <MemberAvatar member={to} index={members.indexOf(to)} />
-          <span className="suggestion-name">{to.name}</span>
+          <span className="suggestion-name">{participantDisplayName(to, ledger)}</span>
         </div>
         <strong>{money(suggestion.amount)}</strong>
         {/* NOTE(VI): Lý do: Bỏ chữ "Đã trả", chỉ để dấu check ✓ theo yêu cầu người dùng
@@ -3005,7 +3215,7 @@ function SettlementSuggestionsPanel({
         <button
           type="button"
           className="button small-button suggestion-check-btn"
-          onClick={() => onRecord(from.id, to.id, suggestion.amount)}
+          onClick={() => onRecord(from.id, to.id, suggestion.amount, suggestion.fromType, suggestion.toType)}
           title="Xác nhận đã chuyển"
           aria-label={`Xác nhận ${from.name} đã chuyển cho ${to.name}`}
         >
@@ -3758,7 +3968,7 @@ function AccountModal({
   onClose: () => void
   onUpdateGroupName?: (newName: string) => Promise<void>
   onAddMember: (name: string, email?: string | null) => Promise<void>
-  onUpdateMember: (memberId: string, newName: string, email: string | null) => Promise<void>
+  onUpdateMember: (memberId: string, newName: string, email: string | null, paymentDetails: Pick<Member, 'bankName' | 'accountHolder' | 'accountNumber' | 'paymentQrDataUrl'>) => Promise<void>
   onUpdateMemberAvatar: (memberId: string, avatarUrl: string | null) => Promise<void>
   onUpdateOwnerAvatar: (avatarUrl: string | null) => Promise<void>
   onSwitchLedger: (ledgerId: string) => Promise<void>
@@ -3814,6 +4024,10 @@ function AccountModal({
   const [editingMember, setEditingMember] = useState<Member | null>(null)
   const [editMemberName, setEditMemberName] = useState('')
   const [editMemberEmail, setEditMemberEmail] = useState('')
+  const [editBankName, setEditBankName] = useState('')
+  const [editAccountHolder, setEditAccountHolder] = useState('')
+  const [editAccountNumber, setEditAccountNumber] = useState('')
+  const [editPaymentQrDataUrl, setEditPaymentQrDataUrl] = useState('')
   const [savingMember, setSavingMember] = useState(false)
   const [memberError, setMemberError] = useState('')
   const [previewAvatar, setPreviewAvatar] = useState<{ url?: string | null; name: string; color?: string; initial?: string } | null>(null)
@@ -3823,6 +4037,7 @@ function AccountModal({
   const [latestVersion, setLatestVersion] = useState<string | null>(null)
   const ownerFileInputRef = useRef<HTMLInputElement>(null)
   const memberFileInputRef = useRef<HTMLInputElement>(null)
+  const paymentQrFileInputRef = useRef<HTMLInputElement>(null)
   const targetMemberIdRef = useRef<string | null>(null)
 
   const currentShareCode = shareCode || activeLedgerId || ''
@@ -3959,10 +4174,19 @@ function AccountModal({
     if (!name || !editingMember) return
     setSavingMember(true); setMemberError('')
     try {
-      await onUpdateMember(editingMember.id, name, email)
+      await onUpdateMember(editingMember.id, name, email, {
+        bankName: editBankName.trim() || null,
+        accountHolder: editAccountHolder.trim() || null,
+        accountNumber: editAccountNumber.trim() || null,
+        paymentQrDataUrl: editPaymentQrDataUrl || null,
+      })
       setEditingMember(null)
       setEditMemberName('')
       setEditMemberEmail('')
+      setEditBankName('')
+      setEditAccountHolder('')
+      setEditAccountNumber('')
+      setEditPaymentQrDataUrl('')
     }
     catch (error) { setMemberError(error instanceof Error ? error.message : 'Không thể lưu thành viên.') }
     finally { setSavingMember(false) }
@@ -3989,6 +4213,20 @@ function AccountModal({
         const file = e.target.files?.[0]
         const id = targetMemberIdRef.current
         if (file && id) void handleMemberAvatarFile(id, file)
+        e.target.value = ''
+      }}
+    />
+    <input
+      ref={paymentQrFileInputRef}
+      type="file"
+      accept="image/*"
+      style={{ display: 'none' }}
+      onChange={(e) => {
+        const file = e.target.files?.[0]
+        if (file) {
+          setMemberError('')
+          void preparePaymentQrImage(file).then(setEditPaymentQrDataUrl).catch(() => setMemberError('Không thể xử lý ảnh mã QR.'))
+        }
         e.target.value = ''
       }}
     />
@@ -4102,6 +4340,11 @@ function AccountModal({
                     setEditingMember(member)
                     setEditMemberName(member.name)
                     setEditMemberEmail(member.email || '')
+                    const paymentInfo = getMemberPaymentInfo(member)
+                    setEditBankName(paymentInfo.bankName || '')
+                    setEditAccountHolder(paymentInfo.accountHolder || '')
+                    setEditAccountNumber(paymentInfo.accountNumber || '')
+                    setEditPaymentQrDataUrl(paymentInfo.paymentQrDataUrl || '')
                   }}
                   title={isOwner ? "Bấm để đổi tên & gắn email đăng nhập" : undefined}
                 >
@@ -4143,15 +4386,34 @@ function AccountModal({
               <input autoFocus value={editMemberName} onChange={(event) => setEditMemberName(event.target.value)} maxLength={60} placeholder="Nhập tên thành viên" required />
             </label>
             <label style={{ marginTop: '8px' }}>
-              <span>Email đăng nhập (để người dùng này cùng vào sổ)</span>
+              <span>Liên kết email để người dùng này vào sửa sổ</span>
               <input type="email" value={editMemberEmail} onChange={(event) => setEditMemberEmail(event.target.value)} placeholder="ví dụ: email@gmail.com (không bắt buộc)" />
-              <small style={{ color: '#6b7280', fontSize: '11px', display: 'block', marginTop: '3px' }}>
-                Người dùng đăng nhập đúng email này sẽ tự động được vào sổ với tên {editingMember.name}.
-              </small>
             </label>
+            <div className="member-payment-editor">
+              <div className="member-payment-editor-title">Thông tin chuyển khoản (không bắt buộc)</div>
+              <label>Ngân hàng
+                <input value={editBankName} onChange={(event) => setEditBankName(event.target.value.toLocaleUpperCase('vi-VN'))} maxLength={80} placeholder="Ví dụ: TECHCOMBANK" />
+              </label>
+              <label>Chủ tài khoản
+                <input value={editAccountHolder} onChange={(event) => setEditAccountHolder(event.target.value.toLocaleUpperCase('vi-VN'))} maxLength={100} placeholder="Tên chủ tài khoản" />
+              </label>
+              <label>Số tài khoản
+                <input value={editAccountNumber} onChange={(event) => setEditAccountNumber(event.target.value)} maxLength={60} placeholder="Số tài khoản" />
+              </label>
+              <div className="member-qr-editor">
+                <span>Ảnh mã QR (không bắt buộc)</span>
+                {editPaymentQrDataUrl && <img src={editPaymentQrDataUrl} alt={`Mã QR của ${editingMember.name}`} />}
+                <div>
+                  <button type="button" className="button secondary" disabled={savingMember} onClick={() => paymentQrFileInputRef.current?.click()}>
+                    {editPaymentQrDataUrl ? 'Đổi ảnh QR' : 'Chọn ảnh QR'}
+                  </button>
+                  {editPaymentQrDataUrl && <button type="button" className="button secondary" disabled={savingMember} onClick={() => setEditPaymentQrDataUrl('')}>Xóa ảnh</button>}
+                </div>
+              </div>
+            </div>
             {memberError && <div className="form-error">{memberError}</div>}
             <div style={{ marginTop: '8px' }}>
-              <button type="button" className="button secondary" disabled={savingMember} onClick={() => { setEditingMember(null); setEditMemberName(''); setEditMemberEmail(''); setMemberError('') }}>Hủy</button>
+              <button type="button" className="button secondary" disabled={savingMember} onClick={() => { setEditingMember(null); setEditMemberName(''); setEditMemberEmail(''); setEditBankName(''); setEditAccountHolder(''); setEditAccountNumber(''); setEditPaymentQrDataUrl(''); setMemberError('') }}>Hủy</button>
               <button type="submit" className="button primary" disabled={savingMember || !editMemberName.trim()}>{savingMember ? 'Đang lưu...' : 'Lưu'}</button>
             </div>
           </form>
@@ -4820,22 +5082,38 @@ function ExpenseDetailModal({
 
 function ExpenseModal({
   members,
+  periodGuests,
+  canAddGuest,
   initial,
   lastExpenseMemberIds,
   minDate,
+  onAddGuest,
   onClose,
   onSave,
 }: {
   members: Member[]
+  periodGuests: PeriodGuest[]
+  canAddGuest: boolean
   initial: Expense | null
   lastExpenseMemberIds?: string[]
   minDate?: string
+  onAddGuest: (name: string) => Promise<PeriodGuest>
   onClose: () => void
   onSave: (expense: Expense) => void
 }) {
+  const [showExistingGuests, setShowExistingGuests] = useState(() => Boolean(initial && (
+    initial.payerType === 'guest' || periodGuests.some((guest) => guest.id === initial.payerId) ||
+    initial.splits.some((split) => split.participantType === 'guest' || periodGuests.some((guest) => guest.id === split.memberId))
+  )))
+  const participants: Member[] = [...members, ...(showExistingGuests ? periodGuests : [])]
   const [title, setTitle] = useState(initial?.title ?? '')
   const [amount, setAmount] = useState(initial?.amount ? String(initial.amount) : '')
   const [payerId, setPayerId] = useState(initial?.payerId ?? members[0]?.id ?? '')
+  const [payerType, setPayerType] = useState<'member' | 'guest'>(initial?.payerType ?? 'member')
+  const [showGuestActions, setShowGuestActions] = useState(false)
+  const [guestName, setGuestName] = useState('')
+  const [addingGuest, setAddingGuest] = useState(false)
+  const [guestError, setGuestError] = useState('')
   const [date, setDate] = useState(initial?.date ?? today())
   const [category, setCategory] = useState(initial?.category ?? categories[0])
   const [note, setNote] = useState(initial?.note ?? '')
@@ -4849,14 +5127,17 @@ function ExpenseModal({
     try {
       const saved = JSON.parse(localStorage.getItem('expense-split-member-ids') ?? 'null')
       if (Array.isArray(saved) && saved.length > 0) {
-        const savedIds = new Set(saved.filter((id): id is string => typeof id === 'string'))
-        const remembered = members.filter((member) => savedIds.has(member.id)).map((member) => member.id)
+        const permanentIds = new Set(members.map((member) => member.id))
+        const persistentMemberIds = saved.filter((id): id is string => typeof id === 'string' && permanentIds.has(id))
+        const savedIds = new Set(persistentMemberIds)
+        const remembered = participants.filter((member) => savedIds.has(member.id)).map((member) => member.id)
+        try { localStorage.setItem('expense-split-member-ids', JSON.stringify(persistentMemberIds)) } catch { /* Existing guest ids are ignored if storage is unavailable. */ }
         if (remembered.length > 0) return remembered
       }
     } catch { /* Use fallback if local storage is unavailable. */ }
     if (lastExpenseMemberIds && lastExpenseMemberIds.length > 0) {
       const fallbackIds = new Set(lastExpenseMemberIds)
-      const remembered = members.filter((member) => fallbackIds.has(member.id)).map((member) => member.id)
+      const remembered = participants.filter((member) => fallbackIds.has(member.id)).map((member) => member.id)
       if (remembered.length > 0) return remembered
     }
     return members.map((member) => member.id)
@@ -4906,36 +5187,59 @@ function ExpenseModal({
   const splitIsValid = splitMode === 'equal' || (splitByPercent ? percentagesValid : splitTotal === numericAmount)
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const splits = splitMode === 'equal' ? equal : splitByPercent ? percentSplits : selected.map((memberId) => ({ memberId, amount: Math.round(Number((custom[memberId] ?? '0').replace(/[,.\s]/g, ''))) }))
+    const rawSplits = splitMode === 'equal' ? equal : splitByPercent ? percentSplits : selected.map((memberId) => ({ memberId, amount: Math.round(Number((custom[memberId] ?? '0').replace(/[,.\s]/g, ''))) }))
+    const splits = rawSplits.map((split) => ({ ...split, participantType: periodGuests.some((guest) => guest.id === split.memberId) ? 'guest' as const : 'member' as const }))
     if (!title.trim() || numericAmount < 1 || !selected.length || !splitIsValid) return
     const finalSplitMode: 'equal' | 'custom' | 'percent' = splitMode === 'equal' ? 'equal' : splitByPercent ? 'percent' : 'custom'
     try {
-      localStorage.setItem('expense-split-member-ids', JSON.stringify(selected))
+      const permanentMemberIds = new Set(members.map((member) => member.id))
+      localStorage.setItem('expense-split-member-ids', JSON.stringify(selected.filter((id) => permanentMemberIds.has(id))))
     } catch { /* ignore */ }
-    onSave({ id: initial?.id ?? makeId(), title: title.trim(), amount: numericAmount, payerId, date, category, note: note.trim(), splitMode: finalSplitMode, splits, periodId: initial?.periodId ?? null, createdAt: initial?.createdAt, updatedAt: new Date().toISOString() })
+    onSave({ id: initial?.id ?? makeId(), title: title.trim(), amount: numericAmount, payerId, payerType, date, category, note: note.trim(), splitMode: finalSplitMode, splits, periodId: initial?.periodId ?? null, createdAt: initial?.createdAt, updatedAt: new Date().toISOString() })
   }
   const updateSelected = (next: string[]) => {
     setSelected(next)
-    try { localStorage.setItem('expense-split-member-ids', JSON.stringify(next)) } catch { /* Selection remains available for this entry. */ }
+    try {
+      const permanentMemberIds = new Set(members.map((member) => member.id))
+      localStorage.setItem('expense-split-member-ids', JSON.stringify(next.filter((id) => permanentMemberIds.has(id))))
+    } catch { /* Selection remains available for this entry. */ }
   }
   const toggleMember = (memberId: string) => updateSelected(selected.includes(memberId) ? selected.filter((id) => id !== memberId) : [...selected, memberId])
-  const selectAllMembers = () => updateSelected(selected.length === members.length ? [] : members.map((member) => member.id))
   const setPercent = (memberId: string, value: string) => setPercentages((current) => ({ ...current, [memberId]: value.replace(',', '.').replace(/[^\d.]/g, '').replace(/(\..*)\./g, '$1') }))
-  return <Modal centered wide eyebrow={null} title={initial ? 'Sửa khoản chi' : 'Thêm khoản chi'} subtitle="" onClose={onClose}><form onSubmit={submit} className="expense-form">
+  async function handleAddGuest() {
+    if (!guestName.trim() || addingGuest) return
+    setAddingGuest(true)
+    setGuestError('')
+    try {
+      const guest = await onAddGuest(guestName)
+      setShowExistingGuests(true)
+      updateSelected([...new Set([...selected, guest.id])])
+      setGuestName('')
+      setShowGuestActions(false)
+    } catch (error) {
+      setGuestError(error instanceof Error ? error.message : 'Không thể thêm khách kỳ này.')
+    } finally {
+      setAddingGuest(false)
+    }
+  }
+  return <><Modal centered wide eyebrow={null} title={initial ? 'Sửa khoản chi' : 'Thêm khoản chi'} subtitle="" onClose={onClose}><form onSubmit={submit} className="expense-form">
     <label>Tên khoản chi<input autoFocus placeholder="Ví dụ: Bữa tối ngày đầu" value={title} onChange={(e) => setTitle(e.target.value)} required maxLength={100} /></label>
     <div className="form-two"><label>Số tiền<span className="input-suffix"><input inputMode="numeric" placeholder="0" value={amount ? new Intl.NumberFormat('vi-VN').format(Number(amount.replace(/[,.\s]/g, ''))) : ''} onChange={(e) => setAmount(e.target.value.replace(/\D/g, ''))} required /><b>₫</b></span></label><label>Ngày chi<input type="date" value={date} onChange={(e) => setDate(e.target.value)} required />{isDateBeforePeriod && <span className="date-hint">Chú ý: Ngày chi trước ngày mở kỳ ({minDate && formatDate(minDate)}), vẫn được lưu vào kỳ này.</span>}</label></div>
-    <div className="form-two"><label>Người đã trả<select value={payerId} onChange={(e) => setPayerId(e.target.value)}>{members.map((member) => <option key={member.id} value={member.id}>{member.name}</option>)}</select></label><label>Danh mục<select value={category} onChange={(e) => setCategory(e.target.value)}>{categories.map((item) => <option key={item}>{item}</option>)}</select></label></div>
-    <div className="form-label-row"><span>Chia cho ai?</span><button type="button" className="text-button inline" onClick={selectAllMembers}>{selected.length === members.length ? 'Bỏ chọn tất cả' : 'Chọn tất cả'}</button></div>
-    <div className="member-chips">{members.map((member, index) => <button type="button" key={member.id} className={`member-chip ${selected.includes(member.id) ? 'selected' : ''}`} onClick={() => toggleMember(member.id)}><MemberAvatar member={member} index={index} className="tiny" />{member.name}{selected.includes(member.id) && <Check size={13} />}</button>)}</div>
+    <div className="form-two"><label>Người đã trả<select value={payerId} onChange={(e) => { setPayerId(e.target.value); setPayerType(periodGuests.some((guest) => guest.id === e.target.value) ? 'guest' : 'member') }}><optgroup label="Thành viên nhóm">{members.map((member) => <option key={member.id} value={member.id}>{member.name}</option>)}</optgroup>{showExistingGuests && periodGuests.length > 0 && <optgroup label="Khách kỳ này">{periodGuests.map((guest) => <option key={guest.id} value={guest.id}>{guest.name} (khách)</option>)}</optgroup>}</select></label><label>Danh mục<select value={category} onChange={(e) => setCategory(e.target.value)}>{categories.map((item) => <option key={item}>{item}</option>)}</select></label></div>
+    <div className="form-label-row"><span>Chia cho ai?</span>{canAddGuest && <button type="button" className="text-button inline" onClick={() => {
+      if (periodGuests.length > 0 && !showExistingGuests) setShowExistingGuests(true)
+      else { setGuestError(''); setShowGuestActions(true) }
+    }}>{periodGuests.length > 0 && !showExistingGuests ? 'Hiện khách' : '+ Thêm khách'}</button>}</div>
+    <div className="member-chips">{participants.map((member, index) => <button type="button" key={member.id} className={`member-chip ${selected.includes(member.id) ? 'selected' : ''}`} onClick={() => toggleMember(member.id)}><MemberAvatar member={member} index={index} className="tiny" />{member.isTemporary ? `${member.name} (khách)` : member.name}{selected.includes(member.id) && <Check size={13} />}</button>)}</div>
     <div className="split-toggle"><button type="button" className={splitMode === 'equal' ? 'selected' : ''} onClick={() => setSplitMode('equal')}>Chia đều</button><button type="button" className={splitMode === 'custom' ? 'selected' : ''} onClick={() => setSplitMode('custom')}>Tùy chỉnh số tiền</button></div>
-    {splitMode === 'custom' && <div className="custom-splits"><div className="custom-splits-header"><label className="percentage-toggle ios-switch-wrap"><input type="checkbox" className="ios-switch-input" checked={splitByPercent} onChange={(event) => setSplitByPercent(event.target.checked)} /><span className="ios-switch-slider" aria-hidden="true" /><span className="percentage-toggle-label">Chia theo %</span></label>{splitByPercent && <small>Tổng phải bằng 100%</small>}</div>{members.filter((member) => selected.includes(member.id)).map((member) => {
+    {splitMode === 'custom' && <div className="custom-splits"><div className="custom-splits-header"><label className="percentage-toggle ios-switch-wrap"><input type="checkbox" className="ios-switch-input" checked={splitByPercent} onChange={(event) => setSplitByPercent(event.target.checked)} /><span className="ios-switch-slider" aria-hidden="true" /><span className="percentage-toggle-label">Chia theo %</span></label>{splitByPercent && <small>Tổng phải bằng 100%</small>}</div>{participants.filter((member) => selected.includes(member.id)).map((member) => {
       const splitAmount = percentSplits.find((item) => item.memberId === member.id)?.amount ?? 0
       return <label className="custom-split-row" key={member.id}><span>{member.name}</span>{splitByPercent ? <span className="split-input-pair"><input aria-label={`Tỷ lệ chia của ${member.name}`} inputMode="decimal" placeholder="%" value={percentages[member.id] ?? ''} onChange={(event) => setPercent(member.id, event.target.value)} /><input aria-label={`Số tiền của ${member.name}`} placeholder="VND" value={numericAmount ? new Intl.NumberFormat('vi-VN').format(splitAmount) : ''} readOnly /></span> : <input className="custom-amount-input" aria-label={`Số tiền của ${member.name}`} inputMode="numeric" placeholder="VND" value={custom[member.id] ? new Intl.NumberFormat('vi-VN').format(Number(custom[member.id].replace(/[,.\s]/g, ''))) : ''} onChange={(event) => setCustom({ ...custom, [member.id]: event.target.value.replace(/\D/g, '') })} />}</label>
     })}</div>}
     <div className={`split-summary ${!splitIsValid ? 'invalid' : ''}`}><span>{splitMode === 'custom' && splitByPercent ? 'Tổng tỷ lệ' : 'Tổng phần chia'}</span><strong>{splitMode === 'custom' && splitByPercent ? `${Number(percentTotal.toFixed(2))}%` : money(splitTotal || 0)}{!splitIsValid && <small>{splitByPercent ? ' · Cần đủ 100%' : ` · Cần khớp ${money(numericAmount || 0)}`}</small>}</strong></div>
     <label>Ghi chú <span className="optional">(không bắt buộc)</span><textarea rows={2} maxLength={400} placeholder="Thêm thông tin nếu cần..." value={note} onChange={(e) => setNote(e.target.value)} /></label>
     <div className="modal-actions"><button type="button" className="button secondary" onClick={onClose}>Hủy</button><button className="button primary" disabled={!title.trim() || numericAmount < 1 || !selected.length || !splitIsValid}><Check size={16} /> Lưu khoản chi</button></div>
-  </form></Modal>
+  </form></Modal>{showGuestActions && canAddGuest && <div className="guest-add-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowGuestActions(false) }} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setShowGuestActions(false) } }}><section className="guest-add-dialog" role="dialog" aria-modal="true" aria-labelledby="guest-add-title"><div className="guest-add-heading"><h2 id="guest-add-title">Thêm khách kỳ này</h2><button type="button" className="icon-button" aria-label="Đóng" onClick={() => setShowGuestActions(false)}><X size={18} /></button></div><p>Khách sẽ chỉ tham gia kỳ đang mở.</p><div className="period-guest-popup-content"><label>Tên khách<input autoFocus aria-label="Tên khách kỳ này" value={guestName} onChange={(event) => setGuestName(event.target.value)} maxLength={60} placeholder="Ví dụ: A" onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void handleAddGuest() } }} /></label>{guestError && <div className="form-error">{guestError}</div>}<div className="modal-actions"><button type="button" className="button secondary" onClick={() => setShowGuestActions(false)}>Hủy</button><button type="button" className="button primary" disabled={!guestName.trim() || addingGuest} onClick={() => void handleAddGuest()}>{addingGuest ? 'Đang thêm…' : 'Thêm khách'}</button></div></div></section></div>}</>
 }
 
 // NOTE(VI): Lý do: Khóa cuộn nền bên dưới và đồng bộ khung hiển thị của tất cả popup theo Visual Viewport trên iPhone/mobile khi bàn phím ảo bật lên

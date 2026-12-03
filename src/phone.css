@@ -79,6 +79,18 @@ input::-moz-placeholder,
 textarea::-moz-placeholder{color:#9ca3af!important;font-size:11.5px!important;font-style:italic!important;font-weight:400!important;opacity:0.75!important}
 .account-add-member-form>div{display:flex;justify-content:flex-end;gap:7px}
 .account-add-member-form .button{height:36px;padding:0 14px;font-size:12.5px}
+.member-payment-editor{display:grid;gap:8px;margin-top:4px;padding:10px;border:1px dashed #d8e0d7;border-radius:9px;background:#fafbf9}
+.account-add-member-form>.member-payment-editor{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+.account-add-member-form>.member-payment-editor>label{display:grid;grid-template-columns:minmax(0,1fr);width:100%;min-width:0;gap:5px}
+.account-add-member-form>.member-payment-editor>label input{width:100%;min-width:0}
+.member-payment-editor-title{font-size:12px;font-weight:700;color:#465349}
+.account-add-member-form>.member-payment-editor>.member-qr-editor{display:grid;grid-template-columns:minmax(0,1fr);width:100%;gap:7px;color:#667067;font-size:12.5px;font-weight:700}
+.member-qr-editor img{width:112px;height:112px;object-fit:contain;padding:4px;border:1px solid #e1e5de;border-radius:8px;background:#fff}
+.member-qr-editor>div{display:flex;justify-content:flex-start;gap:7px;flex-wrap:wrap}
+.receipt-payee-card{margin:5px 0 8px;padding:7px 6px;border:1px dashed #d4ddd4;border-radius:7px;background:#fcfdfb}
+.receipt-payee-name{font-size:10.5px;font-weight:600;color:#344239;margin:0 0 4px}
+.receipt-payee-card .receipt-bank-card{margin:2px auto 5px}
+.receipt-payee-card .receipt-qr-wrap{margin:4px 0 0}
 .content{width:100%;max-width:none;margin:0;padding:20px 17px calc(42px + env(safe-area-inset-bottom,0px))}
 .page-heading{align-items:center;gap:8px;margin-bottom:18px}
 .overview-heading{margin-bottom:15px}
@@ -418,4 +430,20 @@ textarea::-moz-placeholder{color:#9ca3af!important;font-size:11.5px!important;fo
   .modal-card,.centered-modal,.wide-modal{margin:auto;border-radius:16px;width:100%;max-width:100%;max-height:min(88dvh,740px);padding:18px 14px}
   .centered-modal .modal-heading .icon-button{right:-6px}
 }
+
+.form-label-actions{display:flex;align-items:center;gap:12px}
+.period-guest-add{padding:10px;background:#f7f9f6;border:1px dashed #cfdbcf;border-radius:9px}
+.period-guest-add .form-two{grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px}
+.period-guest-add input{min-width:0}
+.period-guest-add .button{white-space:nowrap}
+.guest-add-backdrop{position:fixed;inset:0;z-index:80;display:grid;place-items:center;padding:18px;background:#26342e66;backdrop-filter:blur(2px)}
+.guest-add-dialog{width:min(100%,380px);padding:20px;background:#fff;border:1px solid #efeee8;border-radius:16px;box-shadow:0 16px 50px #26342e30}
+.guest-add-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.guest-add-heading h2{margin:0;font-size:17px;letter-spacing:-.3px}
+.guest-add-dialog>p{margin:5px 0 15px;color:#888f87;font-size:11px}
+.period-guest-popup-content{display:grid;gap:14px;min-width:min(78vw,320px)}
+.period-guest-popup-content label{display:grid;gap:6px;font-size:11px;font-weight:600;color:#586158}
+.period-guest-popup-content input{height:40px;border:1px solid #e1e5de;border-radius:8px;padding:0 11px;color:#26352c;background:#fff}
+.period-guest-popup-content .modal-actions{padding-top:2px}
+@media(max-width:420px){.period-guest-add .form-two{grid-template-columns:1fr}.period-guest-add .button{width:100%}}
 

@@ -2,24 +2,29 @@
 // Trước: Member chỉ có avatarUrl; Ledger chỉ có 1 sổ đơn lẻ gắn theo auth.uid()
 // Sau: Member có email để liên kết tài khoản bạn bè; Ledger có cờ isOwner; bổ sung LedgerListItem để chuyển đổi giữa các sổ
 // Test: Kiểm tra kiểu dữ liệu Member và Ledger
-export type Member = { id: string; name: string; sortOrder: number; active: boolean; avatarUrl?: string | null; email?: string | null }
+export type Member = {
+  id: string; name: string; sortOrder: number; active: boolean; avatarUrl?: string | null; email?: string | null
+  bankName?: string | null; accountHolder?: string | null; accountNumber?: string | null; paymentQrDataUrl?: string | null; paymentInfoConfigured?: boolean
+  isTemporary?: boolean
+}
+export type PeriodGuest = Member & { groupId: string; periodId: string; createdAt: string; isTemporary: true }
 // NOTE(VI): Lý do: Hỗ trợ splitMode gồm 'equal', 'custom' (chia theo số tiền) và 'percent' (chia theo %)
 // Trước: splitMode chỉ là 'equal' | 'custom'
 // Sau: splitMode là 'equal' | 'custom' | 'percent'
 // Test: Tạo khoản chi mới chia theo % và chia theo số tiền, kiểm tra lưu đúng mode
-export type Split = { memberId: string; amount: number }
+export type Split = { memberId: string; amount: number; participantType?: 'member' | 'guest' }
 export type Expense = {
-  id: string; title: string; amount: number; payerId: string; date: string; note: string;
+  id: string; title: string; amount: number; payerId: string; payerType?: 'member' | 'guest'; date: string; note: string;
   category: string; splitMode: 'equal' | 'custom' | 'percent'; splits: Split[]; periodId: string | null; updatedAt: string
   createdAt?: string
 }
 export type Settlement = {
-  id: string; fromMemberId: string; toMemberId: string; amount: number; date: string; note: string; periodId: string | null; updatedAt: string
+  id: string; fromMemberId: string; toMemberId: string; fromType?: 'member' | 'guest'; toType?: 'member' | 'guest'; storage?: 'guest'; amount: number; date: string; note: string; periodId: string | null; updatedAt: string
 }
 export type SettlementPeriod = { id: string; startDate: string; endDate: string | null; status: 'open' | 'pending' | 'settled'; settledAt: string | null }
 export type Ledger = {
   id: string; name: string; ownerAvatarUrl?: string | null;
-  members: Member[]; expenses: Expense[]; settlements: Settlement[]; periods: SettlementPeriod[];
+  members: Member[]; periodGuests?: PeriodGuest[]; expenses: Expense[]; settlements: Settlement[]; periods: SettlementPeriod[];
   isOwner?: boolean; currentUserEmail?: string; currentMemberId?: string | null; isGuest?: boolean;
   shareCode?: string | null
 }
@@ -33,8 +38,9 @@ export type Operation =
   | { opId: string; kind: 'expense_upsert'; record: Expense; expectedUpdatedAt: string | null; groupId?: string }
   | { opId: string; kind: 'expense_delete'; recordId: string; expectedUpdatedAt: string; groupId?: string }
   | { opId: string; kind: 'settlement_upsert'; record: Settlement; groupId?: string }
-  | { opId: string; kind: 'settlement_delete'; recordId: string; groupId?: string }
+  | { opId: string; kind: 'settlement_delete'; recordId: string; storage?: 'guest'; groupId?: string }
   | { opId: string; kind: 'members_update'; groupName: string; members: Member[]; ownerAvatarUrl?: string | null; groupId?: string }
+  | { opId: string; kind: 'period_guest_upsert'; record: PeriodGuest; groupId?: string }
   | { opId: string; kind: 'period_close'; periodId: string; endDate: string; nextPeriod: SettlementPeriod; groupId?: string }
 
 export const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(new Date())
@@ -49,7 +55,7 @@ export function equalSplits(total: number, memberIds: string[]): Split[] {
 }
 
 export function getBalances(ledger: Ledger, periodId?: string) {
-  const balances = new Map(ledger.members.map((member) => [member.id, 0]))
+  const balances = new Map([...ledger.members, ...(ledger.periodGuests ?? [])].map((member) => [member.id, 0]))
   for (const expense of ledger.expenses.filter((item) => periodId === undefined || item.periodId === periodId)) {
     balances.set(expense.payerId, (balances.get(expense.payerId) ?? 0) + expense.amount)
     for (const split of expense.splits) balances.set(split.memberId, (balances.get(split.memberId) ?? 0) - split.amount)
@@ -63,13 +69,14 @@ export function getBalances(ledger: Ledger, periodId?: string) {
 
 export function suggestSettlements(ledger: Ledger, periodId?: string) {
   const balances = getBalances(ledger, periodId)
-  const creditors = ledger.members.map((member) => ({ memberId: member.id, amount: balances.get(member.id) ?? 0 })).filter((x) => x.amount > 0).sort((a, b) => b.amount - a.amount)
-  const debtors = ledger.members.map((member) => ({ memberId: member.id, amount: -(balances.get(member.id) ?? 0) })).filter((x) => x.amount > 0).sort((a, b) => b.amount - a.amount)
-  const suggestions: { fromMemberId: string; toMemberId: string; amount: number }[] = []
+  const participants = [...ledger.members, ...(ledger.periodGuests ?? [])]
+  const creditors = participants.map((member) => ({ memberId: member.id, type: 'periodId' in member ? 'guest' as const : 'member' as const, amount: balances.get(member.id) ?? 0 })).filter((x) => x.amount > 0).sort((a, b) => b.amount - a.amount)
+  const debtors = participants.map((member) => ({ memberId: member.id, type: 'periodId' in member ? 'guest' as const : 'member' as const, amount: -(balances.get(member.id) ?? 0) })).filter((x) => x.amount > 0).sort((a, b) => b.amount - a.amount)
+  const suggestions: { fromMemberId: string; toMemberId: string; fromType: 'member' | 'guest'; toType: 'member' | 'guest'; amount: number }[] = []
   let d = 0; let c = 0
   while (d < debtors.length && c < creditors.length) {
     const amount = Math.min(debtors[d].amount, creditors[c].amount)
-    suggestions.push({ fromMemberId: debtors[d].memberId, toMemberId: creditors[c].memberId, amount })
+    suggestions.push({ fromMemberId: debtors[d].memberId, toMemberId: creditors[c].memberId, fromType: debtors[d].type, toType: creditors[c].type, amount })
     debtors[d].amount -= amount; creditors[c].amount -= amount
     if (debtors[d].amount === 0) d++
     if (creditors[c].amount === 0) c++
