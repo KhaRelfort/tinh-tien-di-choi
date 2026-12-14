@@ -562,7 +562,12 @@ export default function App() {
 
         if (!remote?.id) {
           if (await restoreCachedGuestLedger()) return
-          if (isSkippedSetup && !hasOwned) {
+          if (saved) {
+            setLedger(normalizeLedger(saved))
+            setActiveLedgerId(saved.id)
+            try { localStorage.setItem('chia-tien-active-ledger-id', saved.id) } catch {}
+            setNeedsSetup(false)
+          } else if (isSkippedSetup && !hasOwned) {
             const placeholder: Ledger = {
               id: 'uncreated-personal-ledger',
               name: 'Sổ chi tiêu',
@@ -650,7 +655,12 @@ export default function App() {
         const isSkippedSetup = typeof window !== 'undefined' && localStorage.getItem('chia-tien-skipped-setup') === 'true'
         if (message.toLowerCase().includes('no ledger') || message.toLowerCase().includes('not found')) {
           if (await restoreCachedGuestLedger()) return
-          if (isSkippedSetup) {
+          if (saved) {
+            setLedger(normalizeLedger(saved))
+            setActiveLedgerId(saved.id)
+            try { localStorage.setItem('chia-tien-active-ledger-id', saved.id) } catch {}
+            setNeedsSetup(false)
+          } else if (isSkippedSetup) {
             const placeholder: Ledger = {
               id: 'uncreated-personal-ledger',
               name: 'Sổ chi tiêu',
@@ -955,71 +965,6 @@ export default function App() {
     } catch (error) { setAuthError(error instanceof Error ? error.message : 'Không thể đăng nhập.') }
   }
 
-  async function createLedger(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const form = new FormData(event.currentTarget)
-    const names = [1, 2, 3, 4].map((i) => String(form.get(`member${i}`) ?? '').trim())
-    if (names.some((name) => !name)) return
-    try {
-      const created = normalizeLedger(await initializeCloudLedger(String(form.get('name') ?? 'Sổ chi tiêu'), names))
-      try {
-        localStorage.removeItem('chia-tien-skipped-setup')
-        localStorage.setItem('chia-tien-active-ledger-id', created.id)
-        setActiveLedgerId(created.id)
-        const list = await fetchUserLedgers()
-        setUserLedgers(list)
-      } catch {}
-      setLedger(created); await writeLedger(created); setNeedsSetup(false)
-      await refreshMonthlyTotals()
-    } catch (error) { setAuthError(error instanceof Error ? error.message : 'Không tạo được sổ.') }
-  }
-
-  // NOTE(VI): Lý do: Bổ sung chức năng "Thiết lập nhóm sau" để người dùng có thể bỏ qua form tạo nhóm khi vừa tạo tài khoản và đi vào giao diện app ngay
-  // Trước: Bắt buộc người dùng phải điền tên sổ và 4 thành viên mới được vào app
-  // Sau: Thêm nút "Thiết lập nhóm sau", lưu trạng thái bỏ qua vào localStorage; nếu đã có sổ được mời thì tự động mở sổ đó, nếu chưa thì hiển thị giao diện sổ chi tiêu (chưa tạo)
-  // Test: Tạo nick mới -> Ở form Bắt đầu sổ mới, bấm "Thiết lập nhóm sau" -> Vào thẳng giao diện app; vào Tài khoản vẫn thấy dòng Sổ chi tiêu (chưa tạo) để tạo sau
-  async function handleSkipSetup() {
-    try {
-      localStorage.setItem('chia-tien-skipped-setup', 'true')
-    } catch {}
-
-    let list: LedgerListItem[] = []
-    try {
-      list = await fetchUserLedgers()
-      setUserLedgers(list)
-    } catch {}
-
-    const invited = list.find((l) => !l.isOwner)
-    if (invited) {
-      try {
-        localStorage.setItem('chia-tien-active-ledger-id', invited.id)
-        setActiveLedgerId(invited.id)
-        const remote = await fetchCloudLedger(invited.id)
-        if (remote?.id) {
-          const normalized = normalizeLedger(remote)
-          setLedger(normalized)
-          await writeLedger(normalized)
-          setNeedsSetup(false)
-          await refreshMonthlyTotals()
-          return
-        }
-      } catch {}
-    }
-
-    const placeholder: Ledger = {
-      id: 'uncreated-personal-ledger',
-      name: 'Sổ chi tiêu',
-      members: [],
-      periods: [{ id: makeId(), startDate: today(), endDate: null, status: 'open', settledAt: null }],
-      expenses: [],
-      settlements: [],
-      isOwner: true,
-    }
-    setLedger(placeholder)
-    setActiveLedgerId('uncreated-personal-ledger')
-    setNeedsSetup(false)
-  }
-
   if (isCloudConfigured && !sessionReady) return <div className="loading-screen"><div className="brand-mark"><Wallet /></div><p>Đang mở sổ chi tiêu...</p></div>
   // NOTE(VI): Lý do: Hỗ trợ 3 lựa chọn khi vào app lần đầu: Đăng nhập, Đăng ký, Vào sổ chi tiêu nhóm ngay (không cần tài khoản)
   // Trước: Chỉ có form Đăng nhập và link chuyển sang Đăng ký
@@ -1032,7 +977,24 @@ export default function App() {
   // Trước: Mặc định hiện 3 nút bấm lựa chọn (welcome mode)
   // Sau: Mặc định hiện ngay form nhập mã UUID để người dùng vào sổ nhanh nhất có thể; bên dưới có link/nút chuyển sang Đăng nhập và Đăng ký
   // Test: Mở app trình duyệt mới -> Thấy ngay ô nhập mã sổ chi tiêu/link mời; có nút Đăng nhập và Đăng ký bên dưới
-  if (isCloudConfigured && !session) return (
+  async function createPersonalLedger(name: string, memberNames: string[]) {
+    const created = normalizeLedger(await initializeCloudLedger(name, memberNames))
+    setLedger(created)
+    await writeLedger(created)
+    await refreshMonthlyTotals()
+    try {
+      localStorage.removeItem('chia-tien-skipped-setup')
+      localStorage.setItem('chia-tien-active-ledger-id', created.id)
+      setActiveLedgerId(created.id)
+      const list = await fetchUserLedgers()
+      setUserLedgers(list)
+    } catch {}
+    setNeedsSetup(false)
+    setShowCreateLedgerModal(false)
+    showToast('Đã tạo sổ chi tiêu cá nhân thành công!')
+  }
+
+  if (isCloudConfigured && (!session || needsSetup)) return (
     <div className="auth-screen">
       <div className="auth-card">
         <div style={{ display: 'grid', placeItems: 'center', margin: '0 auto 16px', color: 'var(--green, #257b5c)' }}>
@@ -1157,6 +1119,18 @@ export default function App() {
             <p className="hint">Nếu email cần xác nhận, hãy mở liên kết trong hộp thư trước khi đăng nhập.</p>
           </>
         )}
+        {session && needsSetup && (
+          <div style={{ marginTop: '20px', paddingTop: '16px', borderTop: '1px solid #f0f0ee' }}>
+            <p className="hint">Tài khoản này chưa có sổ chi tiêu.</p>
+            <button
+              type="button"
+              className="button primary full"
+              onClick={() => setShowCreateLedgerModal(true)}
+            >
+              Tạo sổ mới
+            </button>
+          </div>
+        )}
       </div>
       {pendingGuestLedger && (
         <SelectGuestMemberModal
@@ -1165,15 +1139,14 @@ export default function App() {
           onClose={() => setPendingGuestLedger(null)}
         />
       )}
+      {session && needsSetup && showCreateLedgerModal && (
+        <CreatePersonalLedgerModal
+          onClose={() => setShowCreateLedgerModal(false)}
+          onCreate={createPersonalLedger}
+        />
+      )}
     </div>
   )
-  // NOTE(VI): Lý do: Bỏ nền vuông màu xanh, icon ví phóng to nét vẽ màu xanh theo yêu cầu người dùng
-  // Trước: <div className="brand-mark"><Wallet /></div> (nền vuông xanh, icon trắng 20px)
-  // Sau: Icon Wallet to 46px, nét vẽ màu xanh var(--green), không có nền vuông
-  // Test: Tạo tài khoản mới hoặc vào màn hình Bắt đầu sổ mới -> Thấy icon ví nét vẽ xanh to rõ ràng, không có ô vuông nền
-  if (needsSetup && isCloudConfigured) return <div className="auth-screen"><div className="auth-card setup-card"><div style={{ display: 'grid', placeItems: 'center', margin: '0 auto 16px', color: 'var(--green, #257b5c)' }}><Wallet size={46} strokeWidth={2} /></div><span className="eyebrow">BẮT ĐẦU SỔ MỚI</span><h1>Nhóm mình có những ai?</h1><p>Đặt tên sổ và điền tên bốn thành viên. Bạn có thể đổi tên sau.</p>
-    <form onSubmit={(event) => void createLedger(event)} className="auth-form"><label>Tên sổ<input name="name" defaultValue="Sổ chi tiêu" required /></label><div className="member-input-grid">{['Thành viên 1', 'Thành viên 2', 'Thành viên 3', 'Thành viên 4'].map((label, i) => <label key={label}>{label}<input name={`member${i + 1}`} placeholder={['Linh', 'Minh', 'Anh', 'Huy'][i]} required /></label>)}</div>{authError && <div className="form-error">{authError}</div>}<button className="button primary full">Tạo sổ chi tiêu</button><button type="button" className="button secondary full" onClick={() => void handleSkipSetup()}>Thiết lập nhóm sau</button></form>
-  </div></div>
   if (!ledger) return <div className="loading-screen"><p>Đang chuẩn bị sổ chi tiêu...</p></div>
 
   const selectedPeriod = ledger.periods.find((period) => period.status === 'open') ?? [...ledger.periods].sort((a, b) => b.startDate.localeCompare(a.startDate))[0]
@@ -5168,7 +5141,20 @@ function ExpenseModal({
   })
   const numericAmount = Math.round(Number(amount.replace(/[,.\s]/g, '')))
   const equal = equalSplits(numericAmount || 0, selected)
-  const customTotal = selected.reduce((sum, memberId) => sum + Math.round(Number((custom[memberId] ?? '0').replace(/[,.\s]/g, ''))), 0)
+  const hasCustomAmount = (memberId: string) => custom[memberId] !== undefined && custom[memberId] !== ''
+  const readCustomAmount = (memberId: string) => Math.round(Number((custom[memberId] ?? '0').replace(/[,.\s]/g, '')))
+  const customEnteredTotal = selected.reduce((sum, memberId) => sum + (hasCustomAmount(memberId) ? readCustomAmount(memberId) : 0), 0)
+  const customUnfilledIds = selected.filter((memberId) => !hasCustomAmount(memberId))
+  const customRemainder = numericAmount - customEnteredTotal
+  const autoCustomSplits = numericAmount > 0 && customRemainder >= 0 && customUnfilledIds.length > 0
+    ? equalSplits(customRemainder, customUnfilledIds)
+    : []
+  const autoCustomAmountById = new Map(autoCustomSplits.map((item): [string, number] => [item.memberId, item.amount]))
+  const customSplits = selected.map((memberId) => ({
+    memberId,
+    amount: hasCustomAmount(memberId) ? readCustomAmount(memberId) : (autoCustomAmountById.get(memberId) ?? 0),
+  }))
+  const customResolvedTotal = customSplits.reduce((sum, item) => sum + item.amount, 0)
   const percentTotal = selected.reduce((sum, memberId) => sum + (Number((percentages[memberId] ?? '0').replace(',', '.')) || 0), 0)
   const percentagesValid = Math.round(percentTotal * 100) === 10000
   const percentSplits = selected.map((memberId, index) => {
@@ -5178,7 +5164,7 @@ function ExpenseModal({
     return { memberId, amount }
   })
   const customPercentTotal = percentSplits.reduce((sum, item) => sum + item.amount, 0)
-  const splitTotal = splitMode === 'equal' ? numericAmount : splitByPercent ? customPercentTotal : customTotal
+  const splitTotal = splitMode === 'equal' ? numericAmount : splitByPercent ? customPercentTotal : customResolvedTotal
   // NOTE(VI): Lý do: Cho phép lưu ngày chi cũ hơn ngày mở kỳ (trường hợp quên ghi ngay hôm trước), hiển thị chú ý màu vàng nhưng KHÔNG chặn lưu
   // Trước: Chặn lưu bằng isDateInvalid và min={minDate}
   // Sau: Bỏ chặn minDate và isDateInvalid, hiển thị chú ý nhẹ nhàng và vẫn cho lưu bình thường
@@ -5187,7 +5173,7 @@ function ExpenseModal({
   const splitIsValid = splitMode === 'equal' || (splitByPercent ? percentagesValid : splitTotal === numericAmount)
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const rawSplits = splitMode === 'equal' ? equal : splitByPercent ? percentSplits : selected.map((memberId) => ({ memberId, amount: Math.round(Number((custom[memberId] ?? '0').replace(/[,.\s]/g, ''))) }))
+    const rawSplits = splitMode === 'equal' ? equal : splitByPercent ? percentSplits : customSplits
     const splits = rawSplits.map((split) => ({ ...split, participantType: periodGuests.some((guest) => guest.id === split.memberId) ? 'guest' as const : 'member' as const }))
     if (!title.trim() || numericAmount < 1 || !selected.length || !splitIsValid) return
     const finalSplitMode: 'equal' | 'custom' | 'percent' = splitMode === 'equal' ? 'equal' : splitByPercent ? 'percent' : 'custom'
@@ -5232,11 +5218,52 @@ function ExpenseModal({
     }}>{periodGuests.length > 0 && !showExistingGuests ? 'Hiện khách' : '+ Thêm khách'}</button>}</div>
     <div className="member-chips">{participants.map((member, index) => <button type="button" key={member.id} className={`member-chip ${selected.includes(member.id) ? 'selected' : ''}`} onClick={() => toggleMember(member.id)}><MemberAvatar member={member} index={index} className="tiny" />{member.isTemporary ? `${member.name} (khách)` : member.name}{selected.includes(member.id) && <Check size={13} />}</button>)}</div>
     <div className="split-toggle"><button type="button" className={splitMode === 'equal' ? 'selected' : ''} onClick={() => setSplitMode('equal')}>Chia đều</button><button type="button" className={splitMode === 'custom' ? 'selected' : ''} onClick={() => setSplitMode('custom')}>Tùy chỉnh số tiền</button></div>
-    {splitMode === 'custom' && <div className="custom-splits"><div className="custom-splits-header"><label className="percentage-toggle ios-switch-wrap"><input type="checkbox" className="ios-switch-input" checked={splitByPercent} onChange={(event) => setSplitByPercent(event.target.checked)} /><span className="ios-switch-slider" aria-hidden="true" /><span className="percentage-toggle-label">Chia theo %</span></label>{splitByPercent && <small>Tổng phải bằng 100%</small>}</div>{participants.filter((member) => selected.includes(member.id)).map((member) => {
-      const splitAmount = percentSplits.find((item) => item.memberId === member.id)?.amount ?? 0
-      return <label className="custom-split-row" key={member.id}><span>{member.name}</span>{splitByPercent ? <span className="split-input-pair"><input aria-label={`Tỷ lệ chia của ${member.name}`} inputMode="decimal" placeholder="%" value={percentages[member.id] ?? ''} onChange={(event) => setPercent(member.id, event.target.value)} /><input aria-label={`Số tiền của ${member.name}`} placeholder="VND" value={numericAmount ? new Intl.NumberFormat('vi-VN').format(splitAmount) : ''} readOnly /></span> : <input className="custom-amount-input" aria-label={`Số tiền của ${member.name}`} inputMode="numeric" placeholder="VND" value={custom[member.id] ? new Intl.NumberFormat('vi-VN').format(Number(custom[member.id].replace(/[,.\s]/g, ''))) : ''} onChange={(event) => setCustom({ ...custom, [member.id]: event.target.value.replace(/\D/g, '') })} />}</label>
-    })}</div>}
-    <div className={`split-summary ${!splitIsValid ? 'invalid' : ''}`}><span>{splitMode === 'custom' && splitByPercent ? 'Tổng tỷ lệ' : 'Tổng phần chia'}</span><strong>{splitMode === 'custom' && splitByPercent ? `${Number(percentTotal.toFixed(2))}%` : money(splitTotal || 0)}{!splitIsValid && <small>{splitByPercent ? ' · Cần đủ 100%' : ` · Cần khớp ${money(numericAmount || 0)}`}</small>}</strong></div>
+    {splitMode === 'custom' && (
+      <div className="custom-splits">
+        <div className="custom-splits-header">
+          <label className="percentage-toggle ios-switch-wrap">
+            <input type="checkbox" className="ios-switch-input" checked={splitByPercent} onChange={(event) => setSplitByPercent(event.target.checked)} />
+            <span className="ios-switch-slider" aria-hidden="true" />
+            <span className="percentage-toggle-label">Chia theo %</span>
+          </label>
+          {splitByPercent && <small>Tổng phải bằng 100%</small>}
+        </div>
+        {participants.filter((member) => selected.includes(member.id)).map((member) => {
+          const splitAmount = percentSplits.find((item) => item.memberId === member.id)?.amount ?? 0
+          const hasEnteredAmount = hasCustomAmount(member.id)
+          const suggestedAmount = autoCustomAmountById.get(member.id)
+          return (
+            <label className="custom-split-row" key={member.id}>
+              <span>{member.name}</span>
+              {splitByPercent ? (
+                <span className="split-input-pair">
+                  <input aria-label={`Tỷ lệ chia của ${member.name}`} inputMode="decimal" placeholder="%" value={percentages[member.id] ?? ''} onChange={(event) => setPercent(member.id, event.target.value)} />
+                  <input aria-label={`Số tiền của ${member.name}`} placeholder="VND" value={numericAmount ? new Intl.NumberFormat('vi-VN').format(splitAmount) : ''} readOnly />
+                </span>
+              ) : (
+                <input
+                  className="custom-amount-input"
+                  aria-label={`Số tiền của ${member.name}`}
+                  inputMode="numeric"
+                  placeholder={hasEnteredAmount ? 'VND' : suggestedAmount === undefined ? 'VND' : new Intl.NumberFormat('vi-VN').format(suggestedAmount)}
+                  value={hasEnteredAmount ? new Intl.NumberFormat('vi-VN').format(readCustomAmount(member.id)) : ''}
+                  onChange={(event) => setCustom({ ...custom, [member.id]: event.target.value.replace(/\D/g, '') })}
+                />
+              )}
+            </label>
+          )
+        })}
+      </div>
+    )}
+    <div className={`split-summary ${!splitIsValid ? 'invalid' : ''}`}>
+      <span>{splitMode === 'custom' && splitByPercent ? 'Tổng tỷ lệ' : 'Tổng phần chia'}</span>
+      <strong>
+        {splitMode === 'custom' && splitByPercent
+          ? `${Number(percentTotal.toFixed(2))}%`
+          : money(splitTotal || 0)}
+        {!splitIsValid && splitByPercent && <small> · Cần đủ 100%</small>}
+      </strong>
+    </div>
     <label>Ghi chú <span className="optional">(không bắt buộc)</span><textarea rows={2} maxLength={400} placeholder="Thêm thông tin nếu cần..." value={note} onChange={(e) => setNote(e.target.value)} /></label>
     <div className="modal-actions"><button type="button" className="button secondary" onClick={onClose}>Hủy</button><button className="button primary" disabled={!title.trim() || numericAmount < 1 || !selected.length || !splitIsValid}><Check size={16} /> Lưu khoản chi</button></div>
   </form></Modal>{showGuestActions && canAddGuest && <div className="guest-add-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowGuestActions(false) }} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setShowGuestActions(false) } }}><section className="guest-add-dialog" role="dialog" aria-modal="true" aria-labelledby="guest-add-title"><div className="guest-add-heading"><h2 id="guest-add-title">Thêm khách kỳ này</h2><button type="button" className="icon-button" aria-label="Đóng" onClick={() => setShowGuestActions(false)}><X size={18} /></button></div><p>Khách sẽ chỉ tham gia kỳ đang mở.</p><div className="period-guest-popup-content"><label>Tên khách<input autoFocus aria-label="Tên khách kỳ này" value={guestName} onChange={(event) => setGuestName(event.target.value)} maxLength={60} placeholder="Ví dụ: A" onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void handleAddGuest() } }} /></label>{guestError && <div className="form-error">{guestError}</div>}<div className="modal-actions"><button type="button" className="button secondary" onClick={() => setShowGuestActions(false)}>Hủy</button><button type="button" className="button primary" disabled={!guestName.trim() || addingGuest} onClick={() => void handleAddGuest()}>{addingGuest ? 'Đang thêm…' : 'Thêm khách'}</button></div></div></section></div>}</>
