@@ -8,7 +8,7 @@ import {
 import { toCanvas } from 'html-to-image'
 import JSZip from 'jszip'
 import {
-  equalSplits, getBalances, getMemberDebtBreakdown, getUnpaidTotal, makeDemoLedger, makeId, memberColor, money, normalizeLedger,
+  equalSplits, getBalances, getMemberDebtBreakdown, getUnpaidTotal, makeDemoLedger, makeId, memberColor, money, normalizeLedger, MIN_SETTLEMENT_AMOUNT,
   markClosedPeriodsSettled, suggestSettlements, today, type Expense, type Ledger, type LedgerListItem, type Member, type Operation, type PeriodGuest, type Settlement, type SettlementPeriod,
 } from './domain'
 import { clearQueue, queueOperation, readLedger, readQueue, removeOperation, replaceOperation, writeLedger } from './lib/localStore'
@@ -1157,7 +1157,7 @@ export default function App() {
   // Trước: calculationMembers lọc theo financiallyInvolved (ai từng chi tiêu/chia tiền thì luôn hiển thị kể cả khi số dư đã về 0đ)
   // Sau: Chỉ hiển thị các thành viên có số dư khác 0 (balances.get(member.id) !== 0); thành viên có số dư 0đ sẽ tự động được ẩn
   // Test: Thành viên chuyển tiền xong về 0đ -> lập tức ẩn khỏi Số dư hiện tại, chỉ hiện những ai còn nợ (-) hoặc cần nhận (+)
-  const calculationMembers = allParticipants.filter((member) => member.active && (balances.get(member.id) ?? 0) !== 0)
+  const calculationMembers = allParticipants.filter((member) => member.active && Math.abs(balances.get(member.id) ?? 0) >= MIN_SETTLEMENT_AMOUNT)
   const suggestions = suggestSettlements(ledger)
   const unpaidTotal = getUnpaidTotal(ledger)
   const periodSettlements = ledger.settlements

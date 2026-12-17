@@ -67,6 +67,8 @@ export function getBalances(ledger: Ledger, periodId?: string) {
   return balances
 }
 
+export const MIN_SETTLEMENT_AMOUNT = 200
+
 export function suggestSettlements(ledger: Ledger, periodId?: string) {
   const balances = getBalances(ledger, periodId)
   const participants = [...ledger.members, ...(ledger.periodGuests ?? [])]
@@ -81,7 +83,7 @@ export function suggestSettlements(ledger: Ledger, periodId?: string) {
     if (debtors[d].amount === 0) d++
     if (creditors[c].amount === 0) c++
   }
-  return suggestions
+  return suggestions.filter((suggestion) => suggestion.amount >= MIN_SETTLEMENT_AMOUNT)
 }
 
 // NOTE(VI): Lý do: Bóc tách nợ cũ và nợ mới của thành viên theo các kịch bản thực tế khi chia tiền qua nhiều kỳ:
